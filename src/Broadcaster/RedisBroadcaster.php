@@ -52,7 +52,15 @@ class RedisBroadcaster extends BaseBroadcaster
     /**
      * Authenticate a request for a channel.
      *
+     * Guarded (`private-`/`presence-`) channels require an authenticated
+     * user and a registered channel callback approving the access, like
+     * the other drivers: authentication alone never grants a guarded
+     * channel. Presence callbacks may return the member payload, which
+     * becomes `user_info`; otherwise it is formatted from the user.
+     *
      * @param \Psr\Http\Message\ServerRequestInterface $request HTTP request
+     * @throws \Crustum\Broadcasting\Exception\BroadcastingException When guarded channel has no authenticated user
+     * @throws \Crustum\Broadcasting\Exception\InvalidChannelException When no callback matches or the callback denies access
      * @return mixed Authentication result
      */
     public function auth(ServerRequestInterface $request): mixed
@@ -63,18 +71,25 @@ class RedisBroadcaster extends BaseBroadcaster
             throw new BroadcastingException('Missing channel name', 400);
         }
 
-        $user = $this->resolveAuthenticatedUser($request);
+        if (!$this->isGuardedChannel($channelName)) {
+            return ['auth' => true];
+        }
 
-        if ($this->isGuardedChannel($channelName)) {
-            $normalizedChannel = $this->normalizeChannelName($channelName);
+        $presence = str_starts_with($channelName, 'presence-');
+        $user = $this->retrieveUserFromRequest($request, $channelName);
+        if ($user === null) {
+            throw new BroadcastingException(
+                $presence
+                    ? 'User not authenticated for presence channel'
+                    : 'User not authenticated for private channel',
+                401,
+            );
+        }
 
-            if (str_starts_with($channelName, 'private-')) {
-                return $this->authenticatePrivateChannel($normalizedChannel, $user);
-            }
+        $result = $this->verifyUserCanAccessChannel($request, $channelName);
 
-            if (str_starts_with($channelName, 'presence-')) {
-                return $this->authenticatePresenceChannel($normalizedChannel, $user);
-            }
+        if ($presence) {
+            return $this->authenticatePresenceChannel($channelName, $user, $result);
         }
 
         return ['auth' => true];
@@ -327,29 +342,19 @@ LUA;
     }
 
     /**
-     * Authenticate private channel.
-     *
-     * @param string $channel Channel name
-     * @param mixed $user User data
-     * @return array{auth: bool} Authentication result
-     */
-    protected function authenticatePrivateChannel(string $channel, mixed $user): array
-    {
-        if (!$user) {
-            throw new BroadcastingException('User not authenticated for private channel', 401);
-        }
-
-        return ['auth' => true];
-    }
-
-    /**
      * Authenticate presence channel.
      *
+     * A non-empty array callback result becomes the member payload,
+     * matching the other drivers; boolean approval formats the member
+     * payload from the authenticated user instead.
+     *
      * @param string $channel Channel name
-     * @param mixed $user User data
-     * @return array{auth: bool, channel_data: array{id: int|string, user_info: array{id: int|string, name: string}}|array{}} Authentication result
+     * @param mixed $user Normalized user payload
+     * @param mixed $result Channel callback result
+     * @throws \Crustum\Broadcasting\Exception\BroadcastingException When the user is not authenticated
+     * @return array{auth: bool, channel_data: array{id: int|string, user_info: array<string, mixed>}} Authentication result
      */
-    protected function authenticatePresenceChannel(string $channel, mixed $user): array
+    protected function authenticatePresenceChannel(string $channel, mixed $user, mixed $result = null): array
     {
         if (!$user) {
             throw new BroadcastingException('User not authenticated for presence channel', 401);
@@ -359,7 +364,10 @@ LUA;
 
         return [
             'auth' => true,
-            'channel_data' => $userData,
+            'channel_data' => [
+                'id' => $userData['id'],
+                'user_info' => is_array($result) && $result !== [] ? $result : $userData['user_info'],
+            ],
         ];
     }
 

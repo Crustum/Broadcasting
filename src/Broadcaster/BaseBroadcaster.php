@@ -713,7 +713,7 @@ abstract class BaseBroadcaster implements BroadcasterInterface
             'id' => $id,
             'user_info' => [
                 'id' => $id,
-                'name' => $user['full_name'] ?? $user['username'] ?? 'User',
+                'name' => $user['full_name'] ?? $user['username'] ?? $user['name'] ?? 'User',
             ],
         ];
     }
