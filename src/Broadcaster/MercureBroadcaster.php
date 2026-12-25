@@ -4,11 +4,9 @@ declare(strict_types=1);
 namespace Crustum\Broadcasting\Broadcaster;
 
 use ArrayAccess;
-use Authentication\IdentityInterface;
 use Cake\Datasource\EntityInterface;
 use Cake\Http\Cookie\Cookie;
 use Cake\Http\Response;
-use Closure;
 use Crustum\Broadcasting\Channel\Channel;
 use Crustum\Broadcasting\Channel\ChannelInterface;
 use Crustum\Broadcasting\Exception\BroadcastingException;
@@ -694,100 +692,6 @@ class MercureBroadcaster extends BaseBroadcaster
         $result = $this->channelAuthResult($request, $channel);
 
         return !empty($result);
-    }
-
-    /**
-     * Retrieve the user for channel authorization.
-     *
-     * A user resolver registered via `registerUserResolver()` takes
-     * precedence, matching `resolveAuthenticatedUser()`; the request
-     * identity attribute is the fallback. Both sources are normalized
-     * through `normalizeChannelUser()`, so a resolver resolving to no
-     * usable user (for example an empty array) falls back to the
-     * request identity instead of minting grants for an empty identity.
-     *
-     * @param \Psr\Http\Message\ServerRequestInterface $request Incoming HTTP request
-     * @param string $channel Channel name to check
-     * @return mixed User payload or null when no user resolves
-     */
-    protected function retrieveUserFromRequest(ServerRequestInterface $request, string $channel): mixed
-    {
-        if ($this->authenticatedUserCallback instanceof Closure) {
-            $user = $this->normalizeChannelUser(($this->authenticatedUserCallback)($request));
-            if ($user !== null) {
-                return $user;
-            }
-        }
-
-        return $this->normalizeChannelUser(parent::retrieveUserFromRequest($request, $channel));
-    }
-
-    /**
-     * Normalize a resolved user payload for channel authorization.
-     *
-     * Identity wrappers unwrap to their original data. Only entity,
-     * `ArrayAccess`, and array payloads carrying a scalar non-empty
-     * `id` (or, for entities, a scalar non-empty broadcast identifier)
-     * count as a user; anything else is treated as no user so callers
-     * fall back or deny instead of warning on a missing `id` or
-     * minting grants for an empty identity.
-     *
-     * @param mixed $user Resolved user payload
-     * @return \Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed>|null Normalized user or null
-     */
-    protected function normalizeChannelUser(mixed $user): EntityInterface|ArrayAccess|array|null
-    {
-        while ($user instanceof IdentityInterface) {
-            $user = $user->getOriginalData();
-        }
-
-        if ($user instanceof EntityInterface || is_array($user) || $user instanceof ArrayAccess) {
-            return $this->isUsableUserId($this->extractUserIdCandidate($user)) ? $user : null;
-        }
-
-        return null;
-    }
-
-    /**
-     * Extract the raw candidate identifier from a user payload.
-     *
-     * An entity broadcast identifier wins when usable; entities
-     * otherwise read `id` via `get()`, while array and `ArrayAccess`
-     * payloads use the `$user['id']` offset access `formatUserData()`
-     * uses. Callers gate the result through `isUsableUserId()`.
-     *
-     * @param mixed $user User payload
-     * @return mixed Raw candidate identifier or null
-     */
-    protected function extractUserIdCandidate(mixed $user): mixed
-    {
-        if ($user instanceof EntityInterface && method_exists($user, 'getBroadcastIdentifier')) {
-            $identifier = $user->getBroadcastIdentifier();
-            if ($this->isUsableUserId($identifier)) {
-                return $identifier;
-            }
-        }
-
-        if ($user instanceof EntityInterface) {
-            return $user->get('id');
-        }
-
-        if (is_array($user) || $user instanceof ArrayAccess) {
-            return $user['id'] ?? null;
-        }
-
-        return null;
-    }
-
-    /**
-     * Whether a value can serve as a broadcasting user identifier.
-     *
-     * @param mixed $id Candidate identifier
-     * @return bool True for a scalar, non-boolean, non-empty identifier
-     */
-    protected function isUsableUserId(mixed $id): bool
-    {
-        return is_scalar($id) && !is_bool($id) && (string)$id !== '';
     }
 
     /**

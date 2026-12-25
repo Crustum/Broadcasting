@@ -1900,6 +1900,330 @@ class PusherBroadcasterTest extends TestCase
     }
 
     /**
+     * A private channel callback receives the user-resolver user when the
+     * request carries no identity attribute.
+     *
+     * @return void
+     */
+    public function testAuthPrivateUsesArrayUserResolverWhenNoIdentity(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authorizeChannel')
+            ->with('private-room', '123.456')
+            ->returns('{"auth":"test-key:test-signature"}');
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerUserResolver(fn(): array => ['id' => 7]);
+
+        $seenUser = null;
+        $broadcaster->registerChannel('private-room', function (array $user) use (&$seenUser): bool {
+            $seenUser = $user;
+
+            return ($user['id'] ?? null) === 7;
+        });
+
+        $request = (new ServerRequest())->withParsedBody([
+            'channel_name' => 'private-room',
+            'socket_id' => '123.456',
+        ]);
+
+        $result = $broadcaster->auth($request);
+
+        $this->assertIsArray($result);
+        $this->assertSame(['id' => 7], $seenUser);
+    }
+
+    /**
+     * A presence channel callback and the top-level `user_id` both come
+     * from an entity returned by the user resolver when the request
+     * carries no identity attribute.
+     *
+     * @return void
+     */
+    public function testAuthPresenceUsesEntityUserResolverWhenNoIdentity(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $presenceCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authorizePresenceChannel')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$presenceCalls): string {
+                $presenceCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","channel_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerUserResolver(fn(): Entity => new Entity(['id' => 7, 'full_name' => 'Ada']));
+
+        $seenUser = null;
+        $broadcaster->registerChannel('presence-room', function ($user) use (&$seenUser): bool {
+            $seenUser = $user;
+
+            return $user instanceof EntityInterface ? $user->get('id') === 7 : ($user['id'] ?? null) === 7;
+        });
+
+        $request = (new ServerRequest())->withParsedBody([
+            'channel_name' => 'presence-room',
+            'socket_id' => '123.456',
+        ]);
+
+        $result = $broadcaster->auth($request);
+
+        $this->assertIsArray($result);
+        $this->assertInstanceOf(EntityInterface::class, $seenUser);
+        $this->assertSame(7, $seenUser->get('id'));
+        $this->assertSame(
+            [['presence-room', '123.456', '7', ['id' => 7, 'name' => 'Ada']]],
+            $presenceCalls,
+        );
+    }
+
+    /**
+     * A user resolver returning null falls back to the request identity
+     * for both the channel callback and the presence `user_id`.
+     *
+     * @return void
+     */
+    public function testAuthPresenceFallsBackToIdentityWhenUserResolverReturnsNull(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $presenceCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authorizePresenceChannel')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$presenceCalls): string {
+                $presenceCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","channel_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerUserResolver(fn(): mixed => null);
+
+        $seenUser = null;
+        $broadcaster->registerChannel('presence-room', function ($user) use (&$seenUser): bool {
+            $seenUser = $user;
+
+            return $user instanceof EntityInterface ? $user->get('id') === 7 : ($user['id'] ?? null) === 7;
+        });
+
+        $entity = new Entity(['id' => 7, 'full_name' => 'Real Name', 'username' => 'real']);
+        $request = (new ServerRequest())
+            ->withAttribute('identity', new Identity($entity))
+            ->withParsedBody([
+                'channel_name' => 'presence-room',
+                'socket_id' => '123.456',
+            ]);
+
+        $result = $broadcaster->auth($request);
+
+        $this->assertIsArray($result);
+        $this->assertSame($entity, $seenUser);
+        $this->assertSame(
+            [['presence-room', '123.456', '7', ['id' => 7, 'name' => 'Real Name']]],
+            $presenceCalls,
+        );
+    }
+
+    /**
+     * The user resolver wins over the request identity for both the
+     * channel callback and the presence `user_id` (single source).
+     *
+     * @return void
+     */
+    public function testAuthPresenceResolverUserWinsOverIdentityForCallbackAndUserId(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $presenceCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authorizePresenceChannel')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$presenceCalls): string {
+                $presenceCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","channel_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerUserResolver(
+            fn(): Entity => new Entity(['id' => 8, 'full_name' => 'Resolver Eight']),
+        );
+
+        $seenUser = null;
+        $broadcaster->registerChannel('presence-room', function ($user) use (&$seenUser): bool {
+            $seenUser = $user;
+
+            return $user instanceof EntityInterface ? $user->get('id') === 8 : ($user['id'] ?? null) === 8;
+        });
+
+        $entity = new Entity(['id' => 7, 'full_name' => 'Identity Seven', 'username' => 'seven']);
+        $request = (new ServerRequest())
+            ->withAttribute('identity', new Identity($entity))
+            ->withParsedBody([
+                'channel_name' => 'presence-room',
+                'socket_id' => '123.456',
+            ]);
+
+        $result = $broadcaster->auth($request);
+
+        $this->assertIsArray($result);
+        $this->assertInstanceOf(EntityInterface::class, $seenUser);
+        $this->assertSame(8, $seenUser->get('id'));
+        $this->assertSame(
+            [['presence-room', '123.456', '8', ['id' => 8, 'name' => 'Resolver Eight']]],
+            $presenceCalls,
+        );
+    }
+
+    /**
+     * An empty or id-less user resolver result authenticates no user:
+     * `resolveAuthenticatedUser()` returns null and never calls
+     * `authenticateUser()` with a missing id.
+     *
+     * @return void
+     */
+    public function testResolveAuthenticatedUserWithEmptyOrIdLessUserResolverReturnsNull(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        foreach ([[], ['name' => 'x']] as $resolverResult) {
+            $pusher = $this->createPusherMock();
+            $pusher->expects('authenticateUser')->never();
+
+            $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+            $broadcaster->registerUserResolver(fn(): array => $resolverResult);
+
+            $request = (new ServerRequest())->withParsedBody(['socket_id' => '123.456']);
+
+            $this->assertNull($broadcaster->resolveAuthenticatedUser($request));
+        }
+    }
+
+    /**
+     * An empty or id-less user resolver result denies presence auth
+     * cleanly and never calls `authorizePresenceChannel()`.
+     *
+     * @return void
+     */
+    public function testAuthPresenceWithEmptyOrIdLessUserResolverIsDenied(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        foreach ([[], ['name' => 'x']] as $resolverResult) {
+            $presenceCalls = [];
+            $pusher = $this->createPusherMock();
+            $pusher->allows('authorizePresenceChannel')
+                ->resolves(function (mixed ...$args) use (&$presenceCalls): string {
+                    $presenceCalls[] = $args;
+
+                    return '{"auth":"test-key:test-signature","channel_data":"{}"}';
+                });
+
+            $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+            $broadcaster->registerUserResolver(fn(): array => $resolverResult);
+            $broadcaster->registerChannel('presence-room', fn($user): true => true);
+
+            $request = (new ServerRequest())->withParsedBody([
+                'channel_name' => 'presence-room',
+                'socket_id' => '123.456',
+            ]);
+
+            try {
+                $broadcaster->auth($request);
+                $this->fail('Expected presence auth to be denied for an unusable user resolver result.');
+            } catch (BroadcastingException $exception) {
+                $this->assertSame(403, $exception->getCode());
+                $this->assertStringContainsString(
+                    'User not authenticated for presence channel',
+                    $exception->getMessage(),
+                );
+                $this->assertSame([], $presenceCalls);
+            }
+        }
+    }
+
+    /**
+     * A bare entity stored directly as the `identity` attribute (not
+     * wrapped in an Identity) resolves without a fatal.
+     *
+     * @return void
+     */
+    public function testAuthPresenceWithBareEntityIdentityAttribute(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $presenceCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authorizePresenceChannel')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$presenceCalls): string {
+                $presenceCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","channel_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+
+        $seenUser = null;
+        $broadcaster->registerChannel('presence-room', function ($user) use (&$seenUser): bool {
+            $seenUser = $user;
+
+            return $user instanceof EntityInterface ? $user->get('id') === 9 : ($user['id'] ?? null) === 9;
+        });
+
+        $entity = new Entity(['id' => 9, 'full_name' => 'Bare Entity', 'username' => 'bare']);
+        $request = (new ServerRequest())
+            ->withAttribute('identity', $entity)
+            ->withParsedBody([
+                'channel_name' => 'presence-room',
+                'socket_id' => '123.456',
+            ]);
+
+        $result = $broadcaster->auth($request);
+
+        $this->assertIsArray($result);
+        $this->assertSame($entity, $seenUser);
+        $this->assertSame(
+            [['presence-room', '123.456', '9', ['id' => 9, 'name' => 'Bare Entity']]],
+            $presenceCalls,
+        );
+    }
+
+    /**
      * Encrypted private auth via the real Pusher client includes shared_secret.
      *
      * @return void

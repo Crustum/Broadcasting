@@ -8,8 +8,6 @@ use Authentication\IdentityInterface;
 use Cake\Collection\Collection;
 use Cake\Datasource\EntityInterface;
 use Cake\Http\Response;
-use Cake\Http\ServerRequest;
-use Closure;
 use Crustum\Broadcasting\Channel\Channel;
 use Crustum\Broadcasting\Exception\BroadcastingException;
 use Crustum\Broadcasting\Exception\InvalidChannelException;
@@ -343,8 +341,8 @@ class PusherBroadcaster extends BaseBroadcaster
                 throw new BroadcastingException('User not authenticated for presence channel.', 403);
             }
 
-            $resolvedId = $user instanceof EntityInterface ? $user->get('id') : ($user['id'] ?? null);
-            $userId = is_string($resolvedId) || is_int($resolvedId) ? (string)$resolvedId : null;
+            $resolvedId = $this->extractUserIdCandidate($user);
+            $userId = $this->isUsableUserId($resolvedId) ? (string)$resolvedId : null;
 
             if ($userId === null || $userId === '') {
                 throw new BroadcastingException('User not authenticated for presence channel.', 403);
@@ -427,8 +425,11 @@ class PusherBroadcaster extends BaseBroadcaster
     /**
      * Resolve the authenticated user from the request.
      *
-     * Accepts the same payloads as the BaseBroadcaster user-resolver
-     * contract: an identity, an entity, or a plain user array.
+     * Delegates to the shared `retrieveUserFromRequest()` logic: the
+     * registered user resolver wins, the request identity is the
+     * fallback, and the result is normalized to a usable user or null.
+     * Presence and user authentication therefore see the same user the
+     * channel callbacks saw.
      *
      * @param \Psr\Http\Message\ServerRequestInterface $request HTTP request
      * @return \Authentication\IdentityInterface|\Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed>|null User identity or null
@@ -436,23 +437,7 @@ class PusherBroadcaster extends BaseBroadcaster
     protected function resolveUserFromRequest(
         ServerRequestInterface $request,
     ): IdentityInterface|EntityInterface|ArrayAccess|array|null {
-        $user = null;
-        if ($this->authenticatedUserCallback instanceof Closure) {
-            $user = ($this->authenticatedUserCallback)($request);
-        } elseif ($request instanceof ServerRequest) {
-            $user = $this->retrieveUserFromCakeRequest($request);
-        }
-
-        if (
-            $user instanceof IdentityInterface
-            || $user instanceof EntityInterface
-            || $user instanceof ArrayAccess
-            || is_array($user)
-        ) {
-            return $user;
-        }
-
-        return null;
+        return $this->normalizeChannelUser($this->retrieveUserFromRequest($request, ''));
     }
 
     /**

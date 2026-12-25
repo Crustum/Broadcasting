@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Crustum\Broadcasting\Broadcaster;
 
 use ArrayAccess;
+use Authentication\IdentityInterface;
 use Cake\Core\Configure;
 use Cake\Datasource\EntityInterface;
 use Cake\Http\ServerRequest;
@@ -320,16 +321,30 @@ abstract class BaseBroadcaster implements BroadcasterInterface
     /**
      * Retrieve user from request.
      *
+     * A user resolver registered via `registerUserResolver()` takes
+     * precedence; the request identity attribute is the fallback when no
+     * resolver is registered or the resolver resolves to no usable user.
+     * Both sources are normalized through `normalizeChannelUser()`, so
+     * channel callbacks and driver presence/user authentication always
+     * see the same user.
+     *
      * @param \Psr\Http\Message\ServerRequestInterface $request HTTP request
      * @param string $channel Channel name
-     * @return mixed User instance or null
+     * @return mixed Normalized user or null
      */
     protected function retrieveUserFromRequest(
         ServerRequestInterface $request,
         string $channel,
     ): mixed {
+        if ($this->authenticatedUserCallback instanceof Closure) {
+            $user = $this->normalizeChannelUser(($this->authenticatedUserCallback)($request));
+            if ($user !== null) {
+                return $user;
+            }
+        }
+
         if ($request instanceof ServerRequest) {
-            return $this->retrieveUserFromCakeRequest($request);
+            return $this->normalizeChannelUser($this->retrieveUserFromCakeRequest($request));
         }
 
         return null;
@@ -343,11 +358,88 @@ abstract class BaseBroadcaster implements BroadcasterInterface
      */
     protected function retrieveUserFromCakeRequest(ServerRequest $request): mixed
     {
-        if ($request->getAttribute('identity')) {
-            return $request->getAttribute('identity')->getOriginalData();
+        $identity = $request->getAttribute('identity');
+
+        if (
+            $identity instanceof IdentityInterface ||
+            (is_object($identity) && method_exists($identity, 'getOriginalData'))
+        ) {
+            return $identity->getOriginalData();
+        }
+
+        if ($identity instanceof EntityInterface || $identity instanceof ArrayAccess || is_array($identity)) {
+            return $identity;
         }
 
         return null;
+    }
+
+    /**
+     * Normalize a resolved user payload for channel authorization.
+     *
+     * Identity wrappers unwrap to their original data. Only entity,
+     * `ArrayAccess`, and array payloads carrying a scalar non-empty
+     * `id` (or, for entities, a scalar non-empty broadcast identifier)
+     * count as a user; anything else is treated as no user so callers
+     * fall back or deny instead of warning on a missing `id` or
+     * minting grants for an empty identity.
+     *
+     * @param mixed $user Resolved user payload
+     * @return \Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed>|null Normalized user or null
+     */
+    protected function normalizeChannelUser(mixed $user): EntityInterface|ArrayAccess|array|null
+    {
+        while ($user instanceof IdentityInterface) {
+            $user = $user->getOriginalData();
+        }
+
+        if ($user instanceof EntityInterface || is_array($user) || $user instanceof ArrayAccess) {
+            return $this->isUsableUserId($this->extractUserIdCandidate($user)) ? $user : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * Extract the raw candidate identifier from a user payload.
+     *
+     * An entity broadcast identifier wins when usable; entities
+     * otherwise read `id` via `get()`, while array and `ArrayAccess`
+     * payloads use the `$user['id']` offset access `formatUserData()`
+     * uses. Callers gate the result through `isUsableUserId()`.
+     *
+     * @param mixed $user User payload
+     * @return mixed Raw candidate identifier or null
+     */
+    protected function extractUserIdCandidate(mixed $user): mixed
+    {
+        if ($user instanceof EntityInterface && method_exists($user, 'getBroadcastIdentifier')) {
+            $identifier = $user->getBroadcastIdentifier();
+            if ($this->isUsableUserId($identifier)) {
+                return $identifier;
+            }
+        }
+
+        if ($user instanceof EntityInterface) {
+            return $user->get('id');
+        }
+
+        if (is_array($user) || $user instanceof ArrayAccess) {
+            return $user['id'] ?? null;
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether a value can serve as a broadcasting user identifier.
+     *
+     * @param mixed $id Candidate identifier
+     * @return bool True for a scalar, non-boolean, non-empty identifier
+     */
+    protected function isUsableUserId(mixed $id): bool
+    {
+        return is_scalar($id) && !is_bool($id) && (string)$id !== '';
     }
 
     /**
