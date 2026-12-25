@@ -192,9 +192,25 @@ class PusherBroadcaster extends BaseBroadcaster
      * @param string $event Event name
      * @param array<string, mixed> $payload Message payload
      * @return void
+     * @throws \Crustum\Broadcasting\Exception\BroadcastingException
      */
     public function broadcast(array $channels, string $event, array $payload = []): void
     {
+        $socket = null;
+        if (array_key_exists('socket', $payload)) {
+            $socketCandidate = $payload['socket'];
+            unset($payload['socket']);
+            if ($socketCandidate !== null && $socketCandidate !== '') {
+                if (!is_string($socketCandidate)) {
+                    throw new BroadcastingException(
+                        'Broadcast socket must be a non-empty string or null.',
+                        400,
+                    );
+                }
+                $socket = $socketCandidate;
+            }
+        }
+
         $channels = $this->formatChannels($channels);
 
         if ($channels === []) {
@@ -202,15 +218,6 @@ class PusherBroadcaster extends BaseBroadcaster
         }
 
         $this->logBroadcast($channels, $event, $payload);
-
-        $socket = null;
-        if (array_key_exists('socket', $payload)) {
-            $socketCandidate = $payload['socket'];
-            unset($payload['socket']);
-            if (is_string($socketCandidate) && $socketCandidate !== '') {
-                $socket = $socketCandidate;
-            }
-        }
 
         $parameters = $socket !== null ? ['socket_id' => $socket] : [];
 
@@ -231,7 +238,8 @@ class PusherBroadcaster extends BaseBroadcaster
      * Broadcast multiple personalized messages via Pusher batch API.
      *
      * @param array<mixed> $broadcasts Event objects or flat broadcast specs
-     * @param int $chunkSize Max events per triggerBatch call
+     * @param int $chunkSize Max events per triggerBatch call; capped by the
+     *  `bulk.max_batch_size` config ceiling (default 100)
      * @return void
      */
     public function bulkBroadcast(array $broadcasts, int $chunkSize = 100): void
@@ -241,9 +249,9 @@ class PusherBroadcaster extends BaseBroadcaster
             return;
         }
 
-        $maxBatchSize = (int)($this->config['bulk']['max_batch_size'] ?? 10);
+        $maxBatchSize = (int)($this->config['bulk']['max_batch_size'] ?? 100);
         if ($maxBatchSize < 1) {
-            $maxBatchSize = 10;
+            $maxBatchSize = 100;
         }
 
         $chunkSize = max(1, min($chunkSize, $maxBatchSize));
@@ -256,7 +264,7 @@ class PusherBroadcaster extends BaseBroadcaster
                 $channelName = $channels[0] ?? $item['channel'];
                 $payload = $item['data'];
 
-                $this->logBroadcast([$channelName], $item['event'], $item['socket'] !== null
+                $this->logBroadcast([$channelName], $item['event'], $item['socket'] !== null && $item['socket'] !== ''
                     ? $payload + ['socket' => $item['socket']]
                     : $payload);
 
@@ -266,7 +274,7 @@ class PusherBroadcaster extends BaseBroadcaster
                     'data' => $payload,
                 ];
 
-                if ($item['socket'] !== null) {
+                if ($item['socket'] !== null && $item['socket'] !== '') {
                     $entry['socket_id'] = $item['socket'];
                 }
 

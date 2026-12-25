@@ -540,7 +540,9 @@ class Broadcasting
      * @param array<mixed> $broadcasts Event objects or flat specs
      * `{channel, event, data, socket?}`.
      * @param string $connection Connection name
-     * @param int $chunkSize Max items per driver batch request
+     * @param int $chunkSize Max items per driver batch request (default 100;
+     *  drivers may apply a lower configured ceiling, e.g. Pusher's
+     *  `bulk.max_batch_size`)
      * @return void
      */
     public static function bulk(array $broadcasts, string $connection = 'default', int $chunkSize = 100): void

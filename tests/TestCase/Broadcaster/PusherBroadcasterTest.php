@@ -23,6 +23,7 @@ use JMac\Testing\Integrations\PHPUnit\VerifiesDoubles;
 use JMac\Testing\Matching\Argument;
 use Pusher\Pusher;
 use ReflectionClass;
+use ReflectionMethod;
 use TestApp\Broadcasting\InvalidChannel;
 use TestApp\Broadcasting\TestOrderChannel;
 use TestApp\Broadcasting\TestPresenceChannel;
@@ -1147,7 +1148,7 @@ class PusherBroadcasterTest extends TestCase
     }
 
     /**
-     * Test bulkBroadcast uses triggerBatch in chunks of 10 by default
+     * Test bulkBroadcast uses triggerBatch in chunks of 10 when chunkSize is 10
      *
      * @return void
      */
@@ -1420,14 +1421,14 @@ class PusherBroadcasterTest extends TestCase
     }
 
     /**
-     * Bulk batches are capped at the Pusher batch_events limit of 10 by default.
-     *
-     * The Pusher HTTP API accepts at most 10 events per batch_events call on
-     * multi-tenant clusters (and self-hosted servers default to the same).
+     * Bulk batches default to 100 per triggerBatch call (this plugin's
+     * self-hosted default). The hosted Pusher 10-event `batch_events`
+     * limit is an external constraint to opt into via
+     * `bulk.max_batch_size=10`, not the baked-in default.
      *
      * @return void
      */
-    public function testBulkBroadcastCapsBatchAtTenByDefault(): void
+    public function testBulkBroadcastCapsBatchAtHundredByDefault(): void
     {
         $config = [
             'app_id' => 'test-app-id',
@@ -1446,7 +1447,7 @@ class PusherBroadcasterTest extends TestCase
             });
 
         $broadcasts = [];
-        for ($i = 0; $i < 25; $i++) {
+        for ($i = 0; $i < 250; $i++) {
             $broadcasts[] = [
                 'channel' => 'user.' . $i,
                 'event' => 'Notify',
@@ -1457,7 +1458,241 @@ class PusherBroadcasterTest extends TestCase
         $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
         $broadcaster->bulkBroadcast($broadcasts);
 
-        $this->assertSame([10, 10, 5], $batchSizes);
+        $this->assertSame([100, 100, 50], $batchSizes);
+    }
+
+    /**
+     * The `chunkSize` parameter default is 100, matching the default
+     * `bulk.max_batch_size` ceiling, so the documented default is real.
+     *
+     * @return void
+     */
+    public function testBulkBroadcastDefaultsChunkSizeToHundred(): void
+    {
+        $parameter = (new ReflectionMethod(PusherBroadcaster::class, 'bulkBroadcast'))
+            ->getParameters()[1];
+
+        $this->assertSame('chunkSize', $parameter->getName());
+        $this->assertTrue($parameter->isDefaultValueAvailable());
+        $this->assertSame(100, $parameter->getDefaultValue());
+    }
+
+    /**
+     * With a raised config ceiling but no explicit chunk size, batches
+     * still use the default chunk size of 100 (not the raised ceiling).
+     *
+     * @return void
+     */
+    public function testBulkBroadcastDefaultChunkSizeIsHundredEvenWithRaisedConfigCeiling(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+            'bulk' => [
+                'max_batch_size' => 200,
+            ],
+        ];
+
+        $batchSizes = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('triggerBatch')
+            ->times(3)
+            ->resolves(function (mixed ...$args) use (&$batchSizes): object {
+                $batchSizes[] = count((array)$args[0]);
+
+                return (object)['status' => 200];
+            });
+
+        $broadcasts = [];
+        for ($i = 0; $i < 250; $i++) {
+            $broadcasts[] = [
+                'channel' => 'user.' . $i,
+                'event' => 'Notify',
+                'data' => ['i' => $i],
+            ];
+        }
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->bulkBroadcast($broadcasts);
+
+        $this->assertSame([100, 100, 50], $batchSizes);
+    }
+
+    /**
+     * Self-hosted large batches need both the config ceiling and the
+     * chunk size raised: config 200 plus chunk 200 sends 150 items in
+     * one batch call.
+     *
+     * @return void
+     */
+    public function testBulkBroadcastHonoursExplicitChunkSizeWhenConfigCeilingRaised(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+            'bulk' => [
+                'max_batch_size' => 200,
+            ],
+        ];
+
+        $batchSizes = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('triggerBatch')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$batchSizes): object {
+                $batchSizes[] = count((array)$args[0]);
+
+                return (object)['status' => 200];
+            });
+
+        $broadcasts = [];
+        for ($i = 0; $i < 150; $i++) {
+            $broadcasts[] = [
+                'channel' => 'user.' . $i,
+                'event' => 'Notify',
+                'data' => ['i' => $i],
+            ];
+        }
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->bulkBroadcast($broadcasts, 200);
+
+        $this->assertSame([150], $batchSizes);
+    }
+
+    /**
+     * An empty-string bulk socket is omitted from the batch entry, like
+     * the single broadcast path treats it; the Pusher SDK rejects an
+     * empty `socket_id`.
+     *
+     * @return void
+     */
+    public function testBulkBroadcastOmitsEmptyStringSocketId(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $batchCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('triggerBatch')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$batchCalls): object {
+                $batchCalls[] = $args[0];
+
+                return (object)['status' => 200];
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->bulkBroadcast([
+            [
+                'channel' => 'user.1',
+                'event' => 'Notify',
+                'data' => ['ok' => true],
+                'socket' => '',
+            ],
+        ]);
+
+        $this->assertSame(
+            [
+                [
+                    ['channel' => 'user.1', 'name' => 'Notify', 'data' => ['ok' => true]],
+                ],
+            ],
+            $batchCalls,
+        );
+        $this->assertArrayNotHasKey('socket_id', $batchCalls[0][0]);
+    }
+
+    /**
+     * An invalid (non-string) bulk socket throws during normalization,
+     * before any batch is sent.
+     *
+     * @return void
+     */
+    public function testBulkBroadcastRejectsInvalidSocketBeforeSending(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $pusher = $this->createPusherMock();
+        $pusher->expects('triggerBatch')->never();
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+
+        $this->expectException(BroadcastingException::class);
+        $this->expectExceptionMessage('socket');
+
+        $broadcaster->bulkBroadcast([
+            [
+                'channel' => 'user.1',
+                'event' => 'Notify',
+                'data' => ['ok' => true],
+                'socket' => '123.456',
+            ],
+            [
+                'channel' => 'user.2',
+                'event' => 'Notify',
+                'data' => ['ok' => true],
+                'socket' => 123,
+            ],
+        ]);
+    }
+
+    /**
+     * An integer `socket` payload value is invalid input, not a silently
+     * dropped exclusion: it throws before anything is sent.
+     *
+     * @return void
+     */
+    public function testBroadcastRejectsIntegerSocket(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $pusher = $this->createPusherMock();
+        $pusher->expects('trigger')->never();
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+
+        $this->expectException(BroadcastingException::class);
+        $this->expectExceptionMessage('socket');
+
+        $broadcaster->broadcast(['chan'], 'Ev', ['x' => 1, 'socket' => 123]);
+    }
+
+    /**
+     * An array `socket` payload value throws before anything is sent.
+     *
+     * @return void
+     */
+    public function testBroadcastRejectsArraySocket(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $pusher = $this->createPusherMock();
+        $pusher->expects('trigger')->never();
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+
+        $this->expectException(BroadcastingException::class);
+        $this->expectExceptionMessage('socket');
+
+        $broadcaster->broadcast(['chan'], 'Ev', ['x' => 1, 'socket' => ['1.1']]);
     }
 
     /**

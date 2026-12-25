@@ -26,6 +26,7 @@ use Exception;
 use JMac\Testing\Double;
 use JMac\Testing\Integrations\PHPUnit\VerifiesDoubles;
 use LogicException;
+use ReflectionMethod;
 
 /**
  * Broadcasting Test
@@ -629,6 +630,22 @@ class BroadcastingTest extends TestCase
         $broadcasts = TestBroadcaster::getBroadcasts();
         $this->assertCount(1, $broadcasts);
         $this->assertEquals('socket-123', $broadcasts[0]['socket']);
+    }
+
+    /**
+     * Test bulk() defaults its chunk size to 100, matching the Pusher
+     * bulk ceiling default forwarded to bulkBroadcast().
+     *
+     * @return void
+     */
+    public function testBulkDefaultsChunkSizeToHundred(): void
+    {
+        $parameter = (new ReflectionMethod(Broadcasting::class, 'bulk'))
+            ->getParameters()[2];
+
+        $this->assertSame('chunkSize', $parameter->getName());
+        $this->assertTrue($parameter->isDefaultValueAvailable());
+        $this->assertSame(100, $parameter->getDefaultValue());
     }
 
     /**
