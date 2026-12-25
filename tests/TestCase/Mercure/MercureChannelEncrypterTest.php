@@ -88,13 +88,15 @@ class MercureChannelEncrypterTest extends TestCase
             ]),
         );
 
-        $this->assertTrue($decrypter->decryptUsingKey(
+        $result = $decrypter->decrypt(
             $jwe,
             new JWK($encrypter->channelJwk('private-encrypted-a')),
             0,
-        ));
-        $this->assertSame('{"event":"Tick"}', $jwe->getPayload());
-        $this->assertSame(['alg' => 'dir', 'enc' => 'A256GCM'], $jwe->getSharedProtectedHeader());
+        );
+        $this->assertTrue($result->isDecrypted());
+        $decryptedJwe = $result->getJwe();
+        $this->assertSame('{"event":"Tick"}', $decryptedJwe->getPayload());
+        $this->assertSame(['alg' => 'dir', 'enc' => 'A256GCM'], $decryptedJwe->getSharedProtectedHeader());
     }
 
     /**
