@@ -289,15 +289,19 @@ class MercureBroadcaster extends BaseBroadcaster
     }
 
     /**
-     * Broadcast multiple personalized messages, grouping items that share
-     * the same payload into a single Mercure publish with multiple topics.
+     * Broadcast multiple personalized messages, grouping public items that
+     * share the same payload into a single Mercure publish with multiple
+     * topics.
      *
-     * The Mercure spec allows multiple `topic` parameters per POST, so items
-     * with identical event + data + privacy are merged into one Update.
-     * Encrypted channels are published individually (each needs its own JWE).
+     * The Mercure spec allows multiple `topic` parameters per POST, so
+     * public items with identical event + data are merged into one Update.
+     * Guarded (private/presence) and encrypted channels are published
+     * individually through `broadcast()`: a private update must never list
+     * neighbouring channel names in its topics or envelope, and each
+     * encrypted channel needs its own JWE.
      *
      * @param array<mixed> $broadcasts Event objects or flat broadcast specs
-     * @param int $chunkSize Max topics per publish request (default 100)
+     * @param int $chunkSize Max topics per public publish request (default 100)
      * @return void
      */
     public function bulkBroadcast(array $broadcasts, int $chunkSize = 100): void
@@ -312,26 +316,21 @@ class MercureBroadcaster extends BaseBroadcaster
         $chunkSize = max(1, $chunkSize);
 
         $publicGroups = [];
-        $privateGroups = [];
-        $encryptedItems = [];
+        $individualItems = [];
 
         try {
             foreach ($normalized as $item) {
                 $channel = $item['channel'];
                 $payload = $item['data'];
 
-                if ($this->isEncryptedChannel($channel)) {
-                    $encryptedItems[] = $item;
+                if ($this->isEncryptedChannel($channel) || $this->isGuardedChannel($channel)) {
+                    $individualItems[] = $item;
                     continue;
                 }
 
                 $groupKey = $item['event'] . "\0" . json_encode($payload, JSON_THROW_ON_ERROR)
                     . "\0" . ($item['socket'] ?? '');
-                if ($this->isGuardedChannel($channel)) {
-                    $privateGroups[$groupKey][] = $channel;
-                } else {
-                    $publicGroups[$groupKey][] = $channel;
-                }
+                $publicGroups[$groupKey][] = $channel;
             }
 
             foreach ($publicGroups as $groupKey => $channels) {
@@ -344,17 +343,7 @@ class MercureBroadcaster extends BaseBroadcaster
                 }
             }
 
-            foreach ($privateGroups as $groupKey => $channels) {
-                foreach (array_chunk($channels, $chunkSize) as $chunk) {
-                    $this->hub->publish(new Update(
-                        array_map($this->topic(...), $chunk),
-                        $this->buildBulkEnvelope($groupKey, $chunk),
-                        true,
-                    ));
-                }
-            }
-
-            foreach ($encryptedItems as $item) {
+            foreach ($individualItems as $item) {
                 $payload = $item['data'];
                 if ($item['socket'] !== null) {
                     $payload['socket'] = $item['socket'];

@@ -796,11 +796,13 @@ class MercureBroadcasterTest extends TestCase
     }
 
     /**
-     * Bulk broadcast groups private channels with same payload into one private publish.
+     * Bulk broadcast publishes private channels individually, so a private
+     * update never discloses neighbouring channel names in its topics or
+     * envelope.
      *
      * @return void
      */
-    public function testBulkBroadcastGroupsPrivateChannelsByPayload(): void
+    public function testBulkBroadcastPublishesPrivateChannelsIndividually(): void
     {
         $broadcaster = $this->broadcaster();
         $broadcaster->bulkBroadcast([
@@ -808,10 +810,35 @@ class MercureBroadcasterTest extends TestCase
             ['channel' => 'private-b', 'event' => 'Tick', 'data' => ['n' => 1]],
         ]);
 
-        $this->assertCount(1, $this->published);
-        $update = $this->published[0];
-        $this->assertTrue($update->isPrivate());
-        $this->assertCount(2, $update->getTopics());
+        $this->assertCount(2, $this->published);
+
+        $this->assertTrue($this->published[0]->isPrivate());
+        $this->assertSame([$broadcaster->topic('private-a')], $this->published[0]->getTopics());
+        $this->assertSame(['private-a'], $this->envelope($this->published[0])['channels']);
+
+        $this->assertTrue($this->published[1]->isPrivate());
+        $this->assertSame([$broadcaster->topic('private-b')], $this->published[1]->getTopics());
+        $this->assertSame(['private-b'], $this->envelope($this->published[1])['channels']);
+    }
+
+    /**
+     * Bulk broadcast publishes presence channels individually like other
+     * guarded channels.
+     *
+     * @return void
+     */
+    public function testBulkBroadcastPublishesPresenceChannelsIndividually(): void
+    {
+        $broadcaster = $this->broadcaster();
+        $broadcaster->bulkBroadcast([
+            ['channel' => 'presence-a', 'event' => 'Tick', 'data' => ['n' => 1]],
+            ['channel' => 'presence-b', 'event' => 'Tick', 'data' => ['n' => 1]],
+        ]);
+
+        $this->assertCount(2, $this->published);
+        $this->assertSame([$broadcaster->topic('presence-a')], $this->published[0]->getTopics());
+        $this->assertSame(['presence-a'], $this->envelope($this->published[0])['channels']);
+        $this->assertSame(['presence-b'], $this->envelope($this->published[1])['channels']);
     }
 
     /**
