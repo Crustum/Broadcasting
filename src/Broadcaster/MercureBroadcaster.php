@@ -763,7 +763,8 @@ class MercureBroadcaster extends BaseBroadcaster
      * a specific method on the entity wins, otherwise the default `id`
      * applies. Plain payloads carry the identifier under the `id` key
      * (see `PusherBroadcaster` presence auth and `BaseBroadcaster::formatUserData()`,
-     * which derives the id through the same `$user['id']` offset access).
+     * which derives the id through the same candidate extraction, so
+     * presence `user_id` and `user_info.id` always agree).
      * Payloads without a usable `id` yield an empty string instead of
      * warning; normalized channel users always carry a usable id.
      *

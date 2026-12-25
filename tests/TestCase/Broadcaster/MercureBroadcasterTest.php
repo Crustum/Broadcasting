@@ -459,6 +459,113 @@ class MercureBroadcasterTest extends TestCase
     }
 
     /**
+     * User authentication normalizes an entity returned by the user
+     * resolver into an array payload instead of raising a TypeError.
+     *
+     * @return void
+     */
+    public function testResolveAuthenticatedUserNormalizesEntityResolver(): void
+    {
+        $broadcaster = $this->broadcaster();
+        $broadcaster->registerUserResolver(
+            fn(): Entity => new Entity(['id' => 7, 'full_name' => 'Ada', 'email' => 'ada@example.com']),
+        );
+
+        $this->assertSame(
+            ['id' => 7, 'name' => 'Ada', 'email' => 'ada@example.com'],
+            $broadcaster->resolveAuthenticatedUser($this->authRequest([])),
+        );
+    }
+
+    /**
+     * User authentication keeps an array resolver payload as-is.
+     *
+     * @return void
+     */
+    public function testResolveAuthenticatedUserKeepsArrayResolverPayload(): void
+    {
+        $broadcaster = $this->broadcaster();
+        $broadcaster->registerUserResolver(fn(): array => ['id' => 1, 'name' => 'Test User']);
+
+        $this->assertSame(
+            ['id' => 1, 'name' => 'Test User'],
+            $broadcaster->resolveAuthenticatedUser($this->authRequest([])),
+        );
+    }
+
+    /**
+     * User authentication falls back to the request identity when no
+     * resolver is registered, mirroring channel authorization.
+     *
+     * @return void
+     */
+    public function testResolveAuthenticatedUserFallsBackToRequestIdentity(): void
+    {
+        $broadcaster = $this->broadcaster();
+
+        $this->assertSame(
+            ['id' => 5, 'name' => 'Grace'],
+            $broadcaster->resolveAuthenticatedUser(
+                $this->authRequest([], new Entity(['id' => 5, 'full_name' => 'Grace'])),
+            ),
+        );
+    }
+
+    /**
+     * User authentication returns null when the resolver yields no
+     * usable user instead of minting an empty identity.
+     *
+     * @return void
+     */
+    public function testResolveAuthenticatedUserReturnsNullForUnusableResolver(): void
+    {
+        $broadcaster = $this->broadcaster();
+        $broadcaster->registerUserResolver(fn(): Entity => new Entity(['full_name' => 'Ada']));
+
+        $this->assertNull($broadcaster->resolveAuthenticatedUser($this->authRequest([])));
+    }
+
+    /**
+     * Presence user_info id matches the broadcast identifier used as
+     * user_id, even when it differs from the entity id field.
+     *
+     * @return void
+     */
+    public function testPresenceUserInfoIdMatchesBroadcastIdentifier(): void
+    {
+        $entity = new class extends Entity {
+            /**
+             * Custom broadcasting identifier.
+             *
+             * @return string
+             */
+            public function getBroadcastIdentifier(): string
+            {
+                return 'user-' . $this->get('id');
+            }
+        };
+        $entity->set('id', 9);
+        $entity->set('full_name', 'Ada');
+
+        $broadcaster = $this->broadcaster();
+        $broadcaster->registerChannel('presence-room', fn(): true => true);
+
+        $broadcaster->auth($this->authRequest(['presence-room'], $entity));
+
+        $grants = $this->tokenRequests[0]['grants'];
+        $presenceGrant = null;
+        foreach ($grants as $grant) {
+            if ($grant->payload !== null) {
+                $presenceGrant = $grant;
+            }
+        }
+
+        $this->assertNotNull($presenceGrant);
+        $this->assertSame('user-9', $presenceGrant->payload['user_id']);
+        $this->assertSame('user-9', $presenceGrant->payload['user_info']['id']);
+    }
+
+    /**
      * Auth exposes the JWK for an authorized encrypted channel.
      *
      * @return void

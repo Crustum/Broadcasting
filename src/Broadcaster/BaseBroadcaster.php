@@ -78,11 +78,75 @@ abstract class BaseBroadcaster implements BroadcasterInterface
      */
     public function resolveAuthenticatedUser(ServerRequestInterface $request): ?array
     {
-        if ($this->authenticatedUserCallback instanceof Closure) {
-            return ($this->authenticatedUserCallback)($request);
+        $user = $this->retrieveUserFromRequest($request, '');
+        if ($user === null) {
+            return null;
         }
 
-        return null;
+        return $this->authenticatedUserToArray($user);
+    }
+
+    /**
+     * Convert a normalized user payload to the user-auth response shape.
+     *
+     * The registered resolver may return an entity, an `ArrayAccess`
+     * payload, or a plain array; user authentication always answers with
+     * an array carrying the broadcasting identifier (an entity broadcast
+     * identifier wins over the raw `id` field) plus the name, email,
+     * roles, and permissions when the payload provides them. Payloads
+     * without a usable identifier resolve to null.
+     *
+     * @param \Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed> $user Normalized user payload
+     * @return array{id: string|int, name?: string, email?: string, roles?: array<string>, permissions?: array<string>}|null User authentication payload or null when unusable
+     */
+    protected function authenticatedUserToArray(EntityInterface|ArrayAccess|array $user): ?array
+    {
+        $id = $this->extractUserIdCandidate($user);
+        if (!$this->isUsableUserId($id)) {
+            return null;
+        }
+
+        $payload = ['id' => is_string($id) || is_int($id) ? $id : (string)$id];
+
+        $name = $this->userFieldValue($user, 'name')
+            ?? $this->userFieldValue($user, 'full_name')
+            ?? $this->userFieldValue($user, 'username');
+        if (is_string($name) && $name !== '') {
+            $payload['name'] = $name;
+        }
+
+        $email = $this->userFieldValue($user, 'email');
+        if (is_string($email) && $email !== '') {
+            $payload['email'] = $email;
+        }
+
+        foreach (['roles', 'permissions'] as $key) {
+            $value = $this->userFieldValue($user, $key);
+            if (is_array($value)) {
+                $payload[$key] = $value;
+            }
+        }
+
+        return $payload;
+    }
+
+    /**
+     * Read a field from a normalized user payload.
+     *
+     * Entities read through `get()`, array and `ArrayAccess` payloads
+     * through offset access; missing fields resolve to null.
+     *
+     * @param \Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed> $user Normalized user payload
+     * @param string $key Field name
+     * @return mixed Field value or null when absent
+     */
+    protected function userFieldValue(EntityInterface|ArrayAccess|array $user, string $key): mixed
+    {
+        if ($user instanceof EntityInterface) {
+            return $user->get($key);
+        }
+
+        return $user[$key] ?? null;
     }
 
     /**
@@ -640,10 +704,15 @@ abstract class BaseBroadcaster implements BroadcasterInterface
      */
     protected function formatUserData(EntityInterface|ArrayAccess|array $user): array
     {
+        $id = $this->extractUserIdCandidate($user);
+        if (!$this->isUsableUserId($id)) {
+            $id = $user['id'] ?? null;
+        }
+
         return [
-            'id' => $user['id'],
+            'id' => $id,
             'user_info' => [
-                'id' => $user['id'],
+                'id' => $id,
                 'name' => $user['full_name'] ?? $user['username'] ?? 'User',
             ],
         ];
