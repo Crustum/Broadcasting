@@ -305,7 +305,7 @@ abstract class BaseBroadcaster implements BroadcasterInterface
      * @param string $pattern Channel pattern (e.g., 'orders.{order}')
      * @param string $channel Channel name (e.g., 'orders.123')
      * @return \Cake\Datasource\EntityInterface Resolved model entity
-     * @throws \Exception
+     * @throws \Crustum\Broadcasting\Exception\BroadcastingException When the pattern declares no model parameter
      */
     protected function resolveModelFromChannel(string $pattern, string $channel): EntityInterface
     {
@@ -317,7 +317,7 @@ abstract class BaseBroadcaster implements BroadcasterInterface
             }
         }
 
-        throw new Exception("Channel class requires a model parameter in pattern (e.g., 'orders.{order}'), but pattern '{$pattern}' has none. Use closures for simple channels without parameters.");
+        throw new BroadcastingException("Channel class requires a model parameter in pattern (e.g., 'orders.{order}'), but pattern '{$pattern}' has none. Use closures for simple channels without parameters.", 400);
     }
 
     /**

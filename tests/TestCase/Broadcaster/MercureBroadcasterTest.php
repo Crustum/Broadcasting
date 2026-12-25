@@ -459,6 +459,23 @@ class MercureBroadcasterTest extends TestCase
     }
 
     /**
+     * A channel class registered on a pattern without a model parameter
+     * fails with a typed broadcasting exception instead of a generic one.
+     *
+     * @return void
+     */
+    public function testAuthChannelClassWithoutModelParameterThrowsBroadcastingException(): void
+    {
+        $broadcaster = $this->broadcaster();
+        $broadcaster->registerChannel('private-room', TestOrderChannel::class);
+
+        $this->expectException(BroadcastingException::class);
+        $this->expectExceptionMessage('requires a model parameter');
+
+        $broadcaster->auth($this->authRequest(['private-room'], ['id' => 1]));
+    }
+
+    /**
      * User authentication normalizes an entity returned by the user
      * resolver into an array payload instead of raising a TypeError.
      *
