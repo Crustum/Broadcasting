@@ -10,6 +10,7 @@ use Cake\Datasource\EntityInterface;
 use Cake\Http\Response;
 use Cake\Http\ServerRequest;
 use Closure;
+use Crustum\Broadcasting\Channel\Channel;
 use Crustum\Broadcasting\Exception\BroadcastingException;
 use Crustum\Broadcasting\Exception\InvalidChannelException;
 use Crustum\Broadcasting\Trait\PusherChannelConventionsTrait;
@@ -173,9 +174,23 @@ class PusherBroadcaster extends BaseBroadcaster
     }
 
     /**
+     * Format channels array into strings.
+     *
+     * @param array<int, string|\Crustum\Broadcasting\Channel\Channel> $channels Channel names or channel objects
+     * @return array<int, string> String channel names
+     */
+    protected function formatChannels(array $channels): array
+    {
+        return array_map(
+            fn($channel): string => $channel instanceof Channel ? $channel->getName() : (string)$channel,
+            $channels,
+        );
+    }
+
+    /**
      * Broadcast a message to channels.
      *
-     * @param array<string> $channels Channel names
+     * @param array<string|\Crustum\Broadcasting\Channel\Channel> $channels Channel names or channel objects
      * @param string $event Event name
      * @param array<string, mixed> $payload Message payload
      * @return void
@@ -191,9 +206,12 @@ class PusherBroadcaster extends BaseBroadcaster
         $this->logBroadcast($channels, $event, $payload);
 
         $socket = null;
-        if (isset($payload['socket'])) {
-            $socket = $payload['socket'];
+        if (array_key_exists('socket', $payload)) {
+            $socketCandidate = $payload['socket'];
             unset($payload['socket']);
+            if (is_string($socketCandidate) && $socketCandidate !== '') {
+                $socket = $socketCandidate;
+            }
         }
 
         $parameters = $socket !== null ? ['socket_id' => $socket] : [];
@@ -225,9 +243,9 @@ class PusherBroadcaster extends BaseBroadcaster
             return;
         }
 
-        $maxBatchSize = (int)($this->config['bulk']['max_batch_size'] ?? 100);
+        $maxBatchSize = (int)($this->config['bulk']['max_batch_size'] ?? 10);
         if ($maxBatchSize < 1) {
-            $maxBatchSize = 100;
+            $maxBatchSize = 10;
         }
 
         $chunkSize = max(1, min($chunkSize, $maxBatchSize));
@@ -293,7 +311,7 @@ class PusherBroadcaster extends BaseBroadcaster
     /**
      * Get user data for user authentication.
      *
-     * @param \Authentication\IdentityInterface|\Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array{id: string|int, username?: string, full_name?: string} $user User identity
+     * @param \Authentication\IdentityInterface|\Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed> $user User identity
      * @return array<string, mixed>
      */
     protected function getUserData(IdentityInterface|EntityInterface|ArrayAccess|array $user): array
@@ -325,14 +343,22 @@ class PusherBroadcaster extends BaseBroadcaster
                 throw new BroadcastingException('User not authenticated for presence channel.', 403);
             }
 
-            $userData = $this->getUserData($user);
+            $resolvedId = $user instanceof EntityInterface ? $user->get('id') : ($user['id'] ?? null);
+            $userId = is_string($resolvedId) || is_int($resolvedId) ? (string)$resolvedId : null;
 
-            $userId = $user instanceof EntityInterface ? $user->get('id') : $user['id'];
+            if ($userId === null || $userId === '') {
+                throw new BroadcastingException('User not authenticated for presence channel.', 403);
+            }
+
+            $userInfo = is_array($result) && $result !== []
+                ? $result
+                : $this->getUserData($user)['user_info'];
+
             $authString = $this->pusherClient->authorizePresenceChannel(
                 $channelName,
                 $socketId,
-                (string)$userId,
-                $userData['user_info'],
+                $userId,
+                $userInfo,
             );
 
             return $this->decodePusherResponse($request, $authString);
@@ -401,19 +427,29 @@ class PusherBroadcaster extends BaseBroadcaster
     /**
      * Resolve the authenticated user from the request.
      *
+     * Accepts the same payloads as the BaseBroadcaster user-resolver
+     * contract: an identity, an entity, or a plain user array.
+     *
      * @param \Psr\Http\Message\ServerRequestInterface $request HTTP request
-     * @return \Authentication\IdentityInterface|\Cake\Datasource\EntityInterface|null User identity or null
+     * @return \Authentication\IdentityInterface|\Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed>|null User identity or null
      */
-    protected function resolveUserFromRequest(ServerRequestInterface $request): IdentityInterface|EntityInterface|null
-    {
+    protected function resolveUserFromRequest(
+        ServerRequestInterface $request,
+    ): IdentityInterface|EntityInterface|ArrayAccess|array|null {
+        $user = null;
         if ($this->authenticatedUserCallback instanceof Closure) {
-            $result = ($this->authenticatedUserCallback)($request);
-
-            return $result instanceof IdentityInterface ? $result : null;
+            $user = ($this->authenticatedUserCallback)($request);
+        } elseif ($request instanceof ServerRequest) {
+            $user = $this->retrieveUserFromCakeRequest($request);
         }
 
-        if ($request instanceof ServerRequest) {
-            return $this->retrieveUserFromCakeRequest($request);
+        if (
+            $user instanceof IdentityInterface
+            || $user instanceof EntityInterface
+            || $user instanceof ArrayAccess
+            || is_array($user)
+        ) {
+            return $user;
         }
 
         return null;
@@ -433,7 +469,9 @@ class PusherBroadcaster extends BaseBroadcaster
             return null;
         }
 
-        return $body['socket_id'] ?? null;
+        $socketId = $body['socket_id'] ?? null;
+
+        return is_string($socketId) ? $socketId : null;
     }
 
     /**

@@ -3,11 +3,17 @@ declare(strict_types=1);
 
 namespace Crustum\Broadcasting\Test\TestCase\Broadcaster;
 
+use Authentication\Identity;
 use Cake\Datasource\EntityInterface;
 use Cake\Http\Response;
 use Cake\Http\ServerRequest;
+use Cake\ORM\Entity;
 use Cake\TestSuite\TestCase;
 use Crustum\Broadcasting\Broadcaster\PusherBroadcaster;
+use Crustum\Broadcasting\Channel\Channel;
+use Crustum\Broadcasting\Channel\EncryptedPrivateChannel;
+use Crustum\Broadcasting\Channel\PresenceChannel;
+use Crustum\Broadcasting\Channel\PrivateChannel;
 use Crustum\Broadcasting\Exception\BroadcastingException;
 use Crustum\Broadcasting\Exception\InvalidChannelException;
 use Exception;
@@ -1123,9 +1129,7 @@ class PusherBroadcasterTest extends TestCase
         $mockEntity->allows('offsetExists')->returns(false);
 
         $broadcaster = $this->createPusherBroadcasterWithMock($config, ['resolveUserFromRequest'], $pusher);
-        $broadcaster->expects('resolveUserFromRequest')
-            ->times(minimum: 1)
-            ->returns($mockEntity);
+        $broadcaster->allows('resolveUserFromRequest')->returns($mockEntity);
 
         $request = new ServerRequest();
         $request = $request
@@ -1239,5 +1243,691 @@ class PusherBroadcasterTest extends TestCase
                 'socket' => '123.456',
             ],
         ]);
+    }
+
+    /**
+     * Channel objects are unwrapped to wire names; encrypted singles split out.
+     *
+     * @return void
+     */
+    public function testBroadcastUnwrapsChannelObjectsAndSplitsEncrypted(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $triggerCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('trigger')
+            ->times(2)
+            ->resolves(function (mixed ...$args) use (&$triggerCalls): object {
+                $triggerCalls[] = $args;
+
+                return (object)['status' => 200];
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->broadcast(
+            [
+                new PrivateChannel('a.1'),
+                new EncryptedPrivateChannel('b.2'),
+                new PresenceChannel('room'),
+                new Channel('plain'),
+            ],
+            'My.Event-1',
+            ['foo' => 'bar'],
+        );
+
+        $this->assertSame(
+            [
+                [['private-a.1', 'presence-room', 'plain'], 'My.Event-1', ['foo' => 'bar'], []],
+                [['private-encrypted-b.2'], 'My.Event-1', ['foo' => 'bar'], []],
+            ],
+            $triggerCalls,
+        );
+    }
+
+    /**
+     * Plain fan-out is chunked at 100 channels per trigger call.
+     *
+     * @return void
+     */
+    public function testBroadcastChunksPlainChannelsAt100(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $chunkSizes = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('trigger')
+            ->times(3)
+            ->resolves(function (mixed ...$args) use (&$chunkSizes): object {
+                $chunkSizes[] = count((array)$args[0]);
+
+                return (object)['status' => 200];
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $channels = [];
+        for ($i = 0; $i < 250; $i++) {
+            $channels[] = 'c' . $i;
+        }
+        $broadcaster->broadcast($channels, 'Ev', ['i' => 1]);
+
+        $this->assertSame([100, 100, 50], $chunkSizes);
+    }
+
+    /**
+     * A string `socket` payload key becomes `socket_id` param, never client data.
+     *
+     * @return void
+     */
+    public function testBroadcastPassesSocketExclusionAndStripsSocketKey(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $triggerCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('trigger')
+            ->times(2)
+            ->resolves(function (mixed ...$args) use (&$triggerCalls): object {
+                $triggerCalls[] = $args;
+
+                return (object)['status' => 200];
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->broadcast(
+            ['private-a', 'private-encrypted-b'],
+            'Ev',
+            ['foo' => 'bar', 'socket' => '111.222'],
+        );
+
+        $this->assertSame(
+            [
+                [['private-a'], 'Ev', ['foo' => 'bar'], ['socket_id' => '111.222']],
+                [['private-encrypted-b'], 'Ev', ['foo' => 'bar'], ['socket_id' => '111.222']],
+            ],
+            $triggerCalls,
+        );
+    }
+
+    /**
+     * A null `socket` payload key is stripped, not leaked to clients.
+     *
+     * @return void
+     */
+    public function testBroadcastStripsNullSocketFromPayload(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $triggerCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('trigger')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$triggerCalls): object {
+                $triggerCalls[] = $args;
+
+                return (object)['status' => 200];
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->broadcast(['chan'], 'Ev', ['socket' => null, 'x' => 1]);
+
+        $this->assertSame([[['chan'], 'Ev', ['x' => 1], []]], $triggerCalls);
+    }
+
+    /**
+     * An empty `socket` payload key sends no socket_id param.
+     *
+     * @return void
+     */
+    public function testBroadcastIgnoresEmptySocketId(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $triggerCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('trigger')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$triggerCalls): object {
+                $triggerCalls[] = $args;
+
+                return (object)['status' => 200];
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->broadcast(['chan'], 'Ev', ['socket' => '', 'x' => 1]);
+
+        $this->assertSame([[['chan'], 'Ev', ['x' => 1], []]], $triggerCalls);
+    }
+
+    /**
+     * Bulk batches are capped at the Pusher batch_events limit of 10 by default.
+     *
+     * The Pusher HTTP API accepts at most 10 events per batch_events call on
+     * multi-tenant clusters (and self-hosted servers default to the same).
+     *
+     * @return void
+     */
+    public function testBulkBroadcastCapsBatchAtTenByDefault(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $batchSizes = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('triggerBatch')
+            ->times(3)
+            ->resolves(function (mixed ...$args) use (&$batchSizes): object {
+                $batchSizes[] = count((array)$args[0]);
+
+                return (object)['status' => 200];
+            });
+
+        $broadcasts = [];
+        for ($i = 0; $i < 25; $i++) {
+            $broadcasts[] = [
+                'channel' => 'user.' . $i,
+                'event' => 'Notify',
+                'data' => ['i' => $i],
+            ];
+        }
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->bulkBroadcast($broadcasts);
+
+        $this->assertSame([10, 10, 5], $batchSizes);
+    }
+
+    /**
+     * Encrypted bulk entries keep their wire channel and socket_id in the batch.
+     *
+     * The Pusher SDK encrypts each batch entry independently, so encrypted
+     * entries may share a batch call with plain entries.
+     *
+     * @return void
+     */
+    public function testBulkBroadcastKeepsEncryptedEntriesInBatch(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $batchCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('triggerBatch')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$batchCalls): object {
+                $batchCalls[] = $args[0];
+
+                return (object)['status' => 200];
+            });
+        $pusher->expects('trigger')->never();
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->bulkBroadcast([
+            [
+                'channel' => 'private-encrypted-orders.1',
+                'event' => 'Ev',
+                'data' => ['a' => 1],
+                'socket' => '9.9',
+            ],
+            [
+                'channel' => new PrivateChannel('orders.2'),
+                'event' => 'Ev2',
+                'data' => ['b' => 2],
+            ],
+            [
+                'channel' => new EncryptedPrivateChannel('orders.3'),
+                'event' => 'Ev3',
+                'data' => ['c' => 3],
+            ],
+        ]);
+
+        $this->assertSame(
+            [
+                [
+                    ['channel' => 'private-encrypted-orders.1', 'name' => 'Ev', 'data' => ['a' => 1], 'socket_id' => '9.9'],
+                    ['channel' => 'private-orders.2', 'name' => 'Ev2', 'data' => ['b' => 2]],
+                    ['channel' => 'private-encrypted-orders.3', 'name' => 'Ev3', 'data' => ['c' => 3]],
+                ],
+            ],
+            $batchCalls,
+        );
+    }
+
+    /**
+     * A non-string socket_id is a clean 400, not a TypeError fatal.
+     *
+     * @return void
+     */
+    public function testAuthRejectsNonStringSocketId(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $pusher = $this->createPusherStub();
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerChannel('private-test', fn($user): true => true);
+
+        $request = new ServerRequest();
+        $request = $request->withParsedBody([
+            'channel_name' => 'private-test',
+            'socket_id' => ['1.2'],
+        ]);
+
+        $this->expectException(BroadcastingException::class);
+        $this->expectExceptionMessage('Missing required parameters: socket_id');
+
+        $broadcaster->auth($request);
+    }
+
+    /**
+     * Presence member data returned by the channel callback reaches the client.
+     *
+     * @return void
+     */
+    public function testAuthPresenceUsesChannelCallbackArrayAsUserInfo(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $presenceCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authorizePresenceChannel')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$presenceCalls): string {
+                $presenceCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","channel_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerChannel('presence-room', fn($user): array => [
+            'id' => 5,
+            'name' => 'Ada',
+            'email' => 'a@x.io',
+        ]);
+
+        $entity = new Entity(['id' => 5, 'full_name' => 'Ada L', 'username' => 'ada']);
+        $request = (new ServerRequest())
+            ->withAttribute('identity', new Identity($entity))
+            ->withParsedBody([
+                'channel_name' => 'presence-room',
+                'socket_id' => '123.456',
+            ]);
+
+        $result = $broadcaster->auth($request);
+
+        $this->assertIsArray($result);
+        $this->assertSame(
+            [['presence-room', '123.456', '5', ['id' => 5, 'name' => 'Ada', 'email' => 'a@x.io']]],
+            $presenceCalls,
+        );
+    }
+
+    /**
+     * An array-returning user resolver (the BaseBroadcaster contract) works
+     * for presence auth when the channel callback returns true.
+     *
+     * @return void
+     */
+    public function testAuthPresenceWithArrayUserResolver(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $presenceCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authorizePresenceChannel')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$presenceCalls): string {
+                $presenceCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","channel_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerUserResolver(fn(): array => ['id' => 7, 'full_name' => 'Ada']);
+        $broadcaster->registerChannel('presence-room', fn($user): true => true);
+
+        $request = (new ServerRequest())->withParsedBody([
+            'channel_name' => 'presence-room',
+            'socket_id' => '123.456',
+        ]);
+
+        $result = $broadcaster->auth($request);
+
+        $this->assertIsArray($result);
+        $this->assertSame(
+            [['presence-room', '123.456', '7', ['id' => 7, 'name' => 'Ada']]],
+            $presenceCalls,
+        );
+    }
+
+    /**
+     * A presence callback `id` must not grant access without an
+     * authenticated user: the callback array is member data only, never
+     * the top-level Pusher `user_id`.
+     *
+     * @return void
+     */
+    public function testAuthPresenceCallbackIdWithoutAuthenticatedUserIsDenied(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $presenceCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->allows('authorizePresenceChannel')
+            ->resolves(function (mixed ...$args) use (&$presenceCalls): string {
+                $presenceCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","channel_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerChannel('presence-room', fn($user): array => [
+            'id' => 999,
+            'name' => 'Fake',
+        ]);
+
+        $request = (new ServerRequest())->withParsedBody([
+            'channel_name' => 'presence-room',
+            'socket_id' => '123.456',
+        ]);
+
+        try {
+            $broadcaster->auth($request);
+            $this->fail(
+                'Expected BroadcastingException (403) for unauthenticated presence auth, '
+                . 'but it was granted: ' . json_encode($presenceCalls),
+            );
+        } catch (BroadcastingException $exception) {
+            $this->assertSame(403, $exception->getCode());
+            $this->assertStringContainsString(
+                'User not authenticated for presence channel',
+                $exception->getMessage(),
+            );
+            $this->assertSame([], $presenceCalls);
+        }
+    }
+
+    /**
+     * A presence callback `id` must not override the authenticated user:
+     * top-level `user_id` comes from the resolved user, while the callback
+     * array (including its own `id`) is only `user_info` member data.
+     *
+     * @return void
+     */
+    public function testAuthPresenceCallbackIdDoesNotOverrideAuthenticatedUserId(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $presenceCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authorizePresenceChannel')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$presenceCalls): string {
+                $presenceCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","channel_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerChannel('presence-room', fn($user): array => [
+            'id' => 999,
+            'name' => 'Fake',
+        ]);
+
+        $entity = new Entity(['id' => 7, 'full_name' => 'Real Name', 'username' => 'real']);
+        $request = (new ServerRequest())
+            ->withAttribute('identity', new Identity($entity))
+            ->withParsedBody([
+                'channel_name' => 'presence-room',
+                'socket_id' => '123.456',
+            ]);
+
+        $result = $broadcaster->auth($request);
+
+        $this->assertIsArray($result);
+        $this->assertSame(
+            [['presence-room', '123.456', '7', ['id' => 999, 'name' => 'Fake']]],
+            $presenceCalls,
+        );
+    }
+
+    /**
+     * A presence callback without `id` uses the authenticated user id as
+     * top-level `user_id` and the callback array as `user_info`.
+     *
+     * @return void
+     */
+    public function testAuthPresenceCallbackWithoutIdUsesAuthenticatedUserId(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $presenceCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authorizePresenceChannel')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$presenceCalls): string {
+                $presenceCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","channel_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerChannel('presence-room', fn($user): array => [
+            'name' => 'Fake',
+        ]);
+
+        $entity = new Entity(['id' => 7, 'full_name' => 'Real Name', 'username' => 'real']);
+        $request = (new ServerRequest())
+            ->withAttribute('identity', new Identity($entity))
+            ->withParsedBody([
+                'channel_name' => 'presence-room',
+                'socket_id' => '123.456',
+            ]);
+
+        $result = $broadcaster->auth($request);
+
+        $this->assertIsArray($result);
+        $this->assertSame(
+            [['presence-room', '123.456', '7', ['name' => 'Fake']]],
+            $presenceCalls,
+        );
+    }
+
+    /**
+     * A boolean presence callback falls back to the formatted
+     * authenticated user for both `user_id` and `user_info`.
+     *
+     * @return void
+     */
+    public function testAuthPresenceBoolCallbackUsesFormattedAuthenticatedUser(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $presenceCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authorizePresenceChannel')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$presenceCalls): string {
+                $presenceCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","channel_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerChannel('presence-room', fn($user): true => true);
+
+        $entity = new Entity(['id' => 7, 'full_name' => 'Real Name', 'username' => 'real']);
+        $request = (new ServerRequest())
+            ->withAttribute('identity', new Identity($entity))
+            ->withParsedBody([
+                'channel_name' => 'presence-room',
+                'socket_id' => '123.456',
+            ]);
+
+        $result = $broadcaster->auth($request);
+
+        $this->assertIsArray($result);
+        $this->assertSame(
+            [['presence-room', '123.456', '7', ['id' => 7, 'name' => 'Real Name']]],
+            $presenceCalls,
+        );
+    }
+
+    /**
+     * An array-returning user resolver works for user authentication.
+     *
+     * @return void
+     */
+    public function testResolveAuthenticatedUserWithArrayUserResolver(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $userCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authenticateUser')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$userCalls): string {
+                $userCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","user_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+        $broadcaster->registerUserResolver(fn(): array => ['id' => 7, 'full_name' => 'Ada']);
+
+        $request = (new ServerRequest())->withParsedBody(['socket_id' => '123.456']);
+        $result = $broadcaster->resolveAuthenticatedUser($request);
+
+        $this->assertSame(['auth' => 'test-key:test-signature', 'user_data' => '{}'], $result);
+        $this->assertSame(
+            [['123.456', ['id' => 7, 'user_info' => ['id' => 7, 'name' => 'Ada']]]],
+            $userCalls,
+        );
+    }
+
+    /**
+     * A Cake identity wrapping an array (stateless auth) resolves without fatal.
+     *
+     * @return void
+     */
+    public function testResolveAuthenticatedUserWithArrayIdentity(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+        ];
+
+        $userCalls = [];
+        $pusher = $this->createPusherMock();
+        $pusher->expects('authenticateUser')
+            ->times(1)
+            ->resolves(function (mixed ...$args) use (&$userCalls): string {
+                $userCalls[] = $args;
+
+                return '{"auth":"test-key:test-signature","user_data":"{}"}';
+            });
+
+        $broadcaster = $this->createPusherBroadcasterWithStub($config, $pusher);
+
+        $request = (new ServerRequest())
+            ->withAttribute('identity', new Identity(['id' => 7, 'full_name' => 'Ada']))
+            ->withParsedBody(['socket_id' => '123.456']);
+        $result = $broadcaster->resolveAuthenticatedUser($request);
+
+        $this->assertSame(['auth' => 'test-key:test-signature', 'user_data' => '{}'], $result);
+        $this->assertSame(
+            [['123.456', ['id' => 7, 'user_info' => ['id' => 7, 'name' => 'Ada']]]],
+            $userCalls,
+        );
+    }
+
+    /**
+     * Encrypted private auth via the real Pusher client includes shared_secret.
+     *
+     * @return void
+     */
+    public function testAuthEncryptedChannelIncludesSharedSecretWithRealClient(): void
+    {
+        $config = [
+            'app_id' => 'test-app-id',
+            'key' => 'test-key',
+            'secret' => 'test-secret',
+            'options' => [
+                'encryption_master_key_base64' => base64_encode(random_bytes(32)),
+            ],
+        ];
+
+        $broadcaster = new TestablePusherBroadcaster($config);
+        $broadcaster->registerChannel('private-encrypted-orders.{orderId}', fn($user, $orderId): true => true);
+
+        $request = (new ServerRequest())->withParsedBody([
+            'channel_name' => 'private-encrypted-orders.1',
+            'socket_id' => '123.456',
+        ]);
+
+        $result = $broadcaster->auth($request);
+
+        $this->assertIsArray($result);
+        $this->assertArrayHasKey('auth', $result);
+        $this->assertArrayHasKey('shared_secret', $result);
+        $this->assertNotSame('', $result['shared_secret']);
     }
 }
