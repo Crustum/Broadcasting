@@ -26,7 +26,7 @@
         "ext-hash": "Required to use the Ably and Pusher broadcast drivers.",
         "symfony/http-client": "Required to set the Mercure \"client_options\" configuration value.",
         "symfony/mercure": "Required to use the Mercure broadcast driver (^0.8).",
-        "web-token/jwt-library": "Required to use end-to-end encrypted Mercure channels (^4.1)."
+        "web-token/jwt-library": "Required to use end-to-end encrypted Mercure channels (^4.3)."
     },
     "require-dev": {
         "boundwize/structarmed": "^0.15",
@@ -43,7 +43,7 @@
         "react/http": "^1.7",
         "rector/rector": "^2.7",
         "symfony/mercure": "^0.10.0",
-        "web-token/jwt-library": "^4.2"
+        "web-token/jwt-library": "^4.3"
     },
     "autoload": {
         "psr-4": {
