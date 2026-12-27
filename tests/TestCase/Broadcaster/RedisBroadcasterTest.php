@@ -4,9 +4,15 @@ declare(strict_types=1);
 namespace Crustum\Broadcasting\Test\TestCase\Broadcaster;
 
 use Cake\Http\ServerRequest;
+use Cake\ORM\Entity;
 use Cake\TestSuite\TestCase;
 use Crustum\Broadcasting\Broadcaster\RedisBroadcaster;
 use Crustum\Broadcasting\Exception\BroadcastingException;
+use Crustum\Broadcasting\Exception\InvalidChannelException;
+use JMac\Testing\Double;
+use JMac\Testing\Integrations\PHPUnit\VerifiesDoubles;
+use JMac\Testing\Matching\Argument;
+use Redis;
 
 /**
  * RedisBroadcaster Test Case
@@ -15,6 +21,9 @@ use Crustum\Broadcasting\Exception\BroadcastingException;
  */
 class RedisBroadcasterTest extends TestCase
 {
+    use VerifiesDoubles;
+
+    /**
     /**
      * Test subject
      *
@@ -165,6 +174,137 @@ class RedisBroadcasterTest extends TestCase
     }
 
     /**
+     * Test auth denies a private channel when the callback returns false
+     *
+     * @return void
+     */
+    public function testAuthDeniesPrivateChannelWhenCallbackReturnsFalse(): void
+    {
+        $this->redisBroadcaster->registerChannel('private-test', fn($user): bool => false);
+
+        $this->redisBroadcaster->registerUserResolver(fn($request): array => ['id' => 1, 'name' => 'Test User']);
+
+        $request = new ServerRequest();
+        $request = $request->withParsedBody(['channel_name' => 'private-test']);
+
+        $this->expectException(InvalidChannelException::class);
+        $this->expectExceptionMessage('Unauthorized access to channel [private-test].');
+
+        $this->redisBroadcaster->auth($request);
+    }
+
+    /**
+     * Test auth denies a guarded channel with no registered callback,
+     * matching the other drivers: authentication alone is not authorization.
+     *
+     * @return void
+     */
+    public function testAuthDeniesPrivateChannelWithoutRegisteredCallback(): void
+    {
+        $this->redisBroadcaster->registerUserResolver(fn($request): array => ['id' => 1, 'name' => 'Test User']);
+
+        $request = new ServerRequest();
+        $request = $request->withParsedBody(['channel_name' => 'private-test']);
+
+        $this->expectException(InvalidChannelException::class);
+        $this->expectExceptionMessage('Unauthorized access to channel [private-test].');
+
+        $this->redisBroadcaster->auth($request);
+    }
+
+    /**
+     * Test auth denies a presence channel when the callback returns false
+     *
+     * @return void
+     */
+    public function testAuthDeniesPresenceChannelWhenCallbackReturnsFalse(): void
+    {
+        $this->redisBroadcaster->registerChannel('presence-test', fn($user): bool => false);
+
+        $this->redisBroadcaster->registerUserResolver(fn($request): array => ['id' => 1, 'name' => 'Test User']);
+
+        $request = new ServerRequest();
+        $request = $request->withParsedBody(['channel_name' => 'presence-test']);
+
+        $this->expectException(InvalidChannelException::class);
+        $this->expectExceptionMessage('Unauthorized access to channel [presence-test].');
+
+        $this->redisBroadcaster->auth($request);
+    }
+
+    /**
+     * Test presence auth uses a callback array result as user_info
+     *
+     * @return void
+     */
+    public function testAuthPresenceUsesCallbackArrayAsUserInfo(): void
+    {
+        $this->redisBroadcaster->registerChannel(
+            'presence-test',
+            fn($user): array => ['id' => 1, 'name' => 'Callback Name', 'custom' => 'x'],
+        );
+
+        $this->redisBroadcaster->registerUserResolver(fn($request): array => ['id' => 1, 'name' => 'Test User']);
+
+        $request = new ServerRequest();
+        $request = $request->withParsedBody(['channel_name' => 'presence-test']);
+
+        $result = $this->redisBroadcaster->auth($request);
+
+        $this->assertTrue($result['auth']);
+        $this->assertSame(1, $result['channel_data']['id']);
+        $this->assertSame(
+            ['id' => 1, 'name' => 'Callback Name', 'custom' => 'x'],
+            $result['channel_data']['user_info'],
+        );
+    }
+
+    /**
+     * Test auth passes extracted channel parameters to the callback
+     *
+     * @return void
+     */
+    public function testAuthPassesChannelParametersToCallback(): void
+    {
+        $this->redisBroadcaster->registerChannel(
+            'private-orders.{order}',
+            fn($user, $order): bool => $order === '42',
+        );
+
+        $this->redisBroadcaster->registerUserResolver(fn($request): array => ['id' => 1, 'name' => 'Test User']);
+
+        $request = new ServerRequest();
+        $request = $request->withParsedBody(['channel_name' => 'private-orders.42']);
+
+        $result = $this->redisBroadcaster->auth($request);
+
+        $this->assertTrue($result['auth']);
+    }
+
+    /**
+     * Test auth with an entity user resolver on a presence channel
+     *
+     * @return void
+     */
+    public function testAuthWithEntityUserResolver(): void
+    {
+        $this->redisBroadcaster->registerChannel('presence-test', fn($user): true => true);
+
+        $this->redisBroadcaster->registerUserResolver(
+            fn($request): Entity => new Entity(['id' => 3, 'full_name' => 'Ada']),
+        );
+
+        $request = new ServerRequest();
+        $request = $request->withParsedBody(['channel_name' => 'presence-test']);
+
+        $result = $this->redisBroadcaster->auth($request);
+
+        $this->assertTrue($result['auth']);
+        $this->assertSame(3, $result['channel_data']['id']);
+        $this->assertSame(['id' => 3, 'name' => 'Ada'], $result['channel_data']['user_info']);
+    }
+
+    /**
      * Test auth method with presence channel without user
      *
      * @return void
@@ -259,5 +399,103 @@ class RedisBroadcasterTest extends TestCase
         $this->redisBroadcaster->broadcast($channels, $event, $payload);
 
         // Method executed successfully without throwing exception
+    }
+
+    /**
+     * Test bulkBroadcast publishes channel/message pairs via one Lua eval
+     *
+     * @return void
+     */
+    public function testBulkBroadcastUsesPersonalizedLuaScript(): void
+    {
+        $redis = Double::for(Redis::class);
+        $redis->expects('eval')
+            ->with(
+                Argument::satisfies(fn($script): bool => is_string($script) && str_contains($script, 'ARGV[i + 1]')),
+                Argument::satisfies(fn($args): bool => is_array($args) && count($args) === 4
+                    && $args[0] === 'user.1'
+                    && $args[2] === 'user.2'
+                    && is_string($args[1])
+                    && is_string($args[3])
+                    && str_contains($args[1], 'Notify')
+                    && str_contains($args[3], 'Notify')),
+                0,
+            );
+
+        $broadcaster = new TestableRedisBroadcaster([
+            'connection' => 'default',
+            'redis' => [
+                'host' => '127.0.0.1',
+                'port' => 6379,
+            ],
+        ], $redis);
+
+        $broadcaster->bulkBroadcast([
+            [
+                'channel' => 'user.1',
+                'event' => 'Notify',
+                'data' => ['id' => 1],
+            ],
+            [
+                'channel' => 'user.2',
+                'event' => 'Notify',
+                'data' => ['id' => 2],
+            ],
+        ]);
+    }
+
+    /**
+     * Test bulkBroadcast chunks personalized Lua evals
+     *
+     * @return void
+     */
+    public function testBulkBroadcastChunksEvalCalls(): void
+    {
+        $redis = Double::for(Redis::class);
+        $redis->expects('eval')
+            ->times(2)
+            ->returns(1);
+
+        $broadcaster = new TestableRedisBroadcaster([
+            'connection' => 'default',
+            'bulk' => [
+                'max_batch_size' => 2,
+            ],
+            'redis' => [
+                'host' => '127.0.0.1',
+                'port' => 6379,
+            ],
+        ], $redis);
+
+        $broadcasts = [];
+        for ($i = 0; $i < 3; $i++) {
+            $broadcasts[] = [
+                'channel' => 'user.' . $i,
+                'event' => 'Notify',
+                'data' => ['i' => $i],
+            ];
+        }
+
+        $broadcaster->bulkBroadcast($broadcasts, 2);
+    }
+
+    /**
+     * Test bulkBroadcast is a no-op for an empty list
+     *
+     * @return void
+     */
+    public function testBulkBroadcastWithEmptyList(): void
+    {
+        $redis = Double::for(Redis::class);
+        $redis->expects('eval')->never();
+
+        $broadcaster = new TestableRedisBroadcaster([
+            'connection' => 'default',
+            'redis' => [
+                'host' => '127.0.0.1',
+                'port' => 6379,
+            ],
+        ], $redis);
+        $broadcaster->bulkBroadcast([]);
     }
 }

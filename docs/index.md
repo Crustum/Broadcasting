@@ -6,9 +6,11 @@
     - [Pusher Channels](#pusher-channels)
     - [Redis](#redis)
     - [Log Driver](#log-driver)
+    - [Mercure](#mercure)
 - [Client Side Installation](#client-side-installation)
     - [Laravel Echo](#laravel-echo)
     - [Pusher Channels](#client-pusher-channels)
+    - [Mercure (EventSource)](#mercure-eventsource)
 - [Concept Overview](#concept-overview)
     - [Using an Example Application](#using-example-application)
 - [Defining Broadcast Events](#defining-broadcast-events)
@@ -20,24 +22,29 @@
 - [Authorizing Channels](#authorizing-channels)
     - [Defining Authorization Callbacks](#defining-authorization-callbacks)
     - [Channel Authorization Routes](#channel-authorization-routes)
+    - [CSRF and Channel Authorization](#csrf-and-channel-authorization)
+    - [Encrypted Channels](#encrypted-channels)
 - [Broadcasting Events](#broadcasting-events)
     - [Only to Others](#only-to-others)
     - [Customizing the Connection](#customizing-the-connection)
     - [Anonymous Events](#anonymous-events)
+    - [Bulk Broadcasting](#bulk-broadcasting)
 - [Receiving Broadcasts](#receiving-broadcasts)
     - [Listening for Events](#listening-for-events)
     - [Leaving a Channel](#leaving-a-channel)
     - [Namespaces](#namespaces)
-    - [Using React or Vue](#using-react-or-vue)
+    - [Using React, Vue, or Svelte](#using-react-vue-or-svelte)
 - [Presence Channels](#presence-channels)
     - [Authorizing Presence Channels](#authorizing-presence-channels)
     - [Joining Presence Channels](#joining-presence-channels)
     - [Broadcasting to Presence Channels](#broadcasting-to-presence-channels)
+- [Encrypted Private Channels](#encrypted-private-channels)
 - [Model Broadcasting](#model-broadcasting)
     - [Model Broadcasting Behavior](#model-broadcasting-behavior)
     - [Listening for Model Broadcasts](#listening-for-model-broadcasts)
 - [Client Events](#client-events)
 - [Notifications](#notifications)
+    - [Using React, Vue, or Svelte](#notifications-using-react-vue-or-svelte)
     - [Stop Listening for Notifications](#stop-listening-for-notifications)
 - [Testing](#testing)
     - [Asserting Broadcasts Sent](#asserting-broadcasts-sent)
@@ -62,7 +69,7 @@ The core concepts behind broadcasting are simple: clients connect to named chann
 <a name="supported-drivers"></a>
 #### Supported Drivers
 
-By default, CakePHP includes four server-side broadcasting drivers for you to choose from: [Pusher Channels](https://pusher.com/channels), Redis, Log, and Null.
+By default, CakePHP includes four server-side broadcasting drivers for you to choose from: [Pusher Channels](https://pusher.com/channels), Redis, Log, and Null. An optional [Mercure](#mercure) driver is also available for Server-Sent Events broadcasting.
 
 <a name="quickstart"></a>
 ## Quickstart
@@ -147,7 +154,7 @@ return [
 Once you have enabled event broadcasting, you're ready to learn more about [defining broadcast events](#defining-broadcast-events) and [listening for events](#listening-for-events).
 
 > [!NOTE]
-> Before broadcasting any events, you should first configure and run a queue worker. All event broadcasting is done via queued jobs so that the response time of your application is not seriously affected by events being broadcast.
+> Before broadcasting any events, you should first configure and run a queue worker. All event broadcasting is done via queued jobs so that the response time of your application is not seriously affected by events being broadcast. The Mercure driver is an exception, as it [broadcasts events synchronously](#mercure-synchronous-broadcasting) by default.
 
 <a name="server-side-installation"></a>
 ## Server Side Installation
@@ -191,6 +198,24 @@ The `config/broadcasting.php` file's `pusher` configuration also allows you to s
 ],
 ```
 
+<a name="pusher-encrypted-private-channels"></a>
+#### Encrypted Private Channels
+
+If you plan to use [end-to-end encrypted private channels](#encrypted-private-channels), add an `encryption_master_key_base64` option containing a base64-encoded, 32-byte key to the `pusher` connection's `options` array:
+
+```php
+'options' => [
+    // ...
+    'encryption_master_key_base64' => env('PUSHER_ENCRYPTION_MASTER_KEY'),
+],
+```
+
+You may generate a suitable key using the `openssl` command:
+
+```shell
+openssl rand -base64 32
+```
+
 Finally, you are ready to install and configure [Laravel Echo](#client-side-installation), which will receive the broadcast events on the client-side.
 
 <a name="redis"></a>
@@ -211,6 +236,99 @@ When the Redis broadcaster publishes an event, it will be published on the event
 
 The `log` broadcaster is primarily used for development and debugging. Instead of broadcasting events to a real-time service, it will log all broadcast events to your application's log files. This is useful for testing your broadcasting logic without setting up external services.
 
+<a name="mercure"></a>
+### Mercure
+
+The [Mercure](https://mercure.rocks/) driver broadcasts updates as Server-Sent Events through a Mercure hub. Every joined topic is multiplexed over one `EventSource` connection guarded by a single authorization cookie, so a single subscriber token covers all currently joined channels.
+
+Install the required packages:
+
+```bash
+composer require symfony/mercure
+```
+
+For end-to-end encrypted channels, also install the JWT library:
+
+```bash
+composer require web-token/jwt-library
+```
+
+Configure the Mercure connection in `config/broadcasting.php`:
+
+```php
+'mercure' => [
+    'className' => 'Crustum/Broadcasting.Mercure',
+    'url' => env('MERCURE_URL'),
+    'public_url' => env('MERCURE_PUBLIC_URL'),
+    'secret' => env('MERCURE_JWT_SECRET'),
+    'encryption_key' => env('MERCURE_ENCRYPTION_KEY'),
+    'claims' => [
+        'iss' => env('MERCURE_JWT_ISSUER'),
+    ],
+    'subscribe_expiration' => (int)env('MERCURE_SUBSCRIBE_EXPIRATION', 5),
+    'async' => (bool)env('MERCURE_ASYNC', false),
+],
+```
+
+Set the environment variables in your `.env` file:
+
+```ini
+MERCURE_URL="https://hub.example.com/.well-known/mercure"
+MERCURE_PUBLIC_URL="https://hub.example.com/.well-known/mercure"
+MERCURE_JWT_SECRET="your-jwt-secret-at-least-32-bytes-long"
+MERCURE_ENCRYPTION_KEY="base64:your-base64-encoded-32-byte-key"
+MERCURE_JWT_ISSUER="https://your-app.example.com"
+MERCURE_SUBSCRIBE_EXPIRATION=5
+MERCURE_ASYNC=false
+```
+
+Relative `url` and `public_url` values are resolved against your application's full base URL, so `/.well-known/mercure` works without repeating the domain.
+
+When `url` is empty and the application runs on FrankenPHP with its built-in Mercure hub enabled, the driver falls back to the FrankenPHP hub automatically.
+
+<a name="mercure-frankenphp"></a>
+#### FrankenPHP's Built-In Hub
+
+[FrankenPHP](https://frankenphp.dev) includes a built-in Mercure hub. When your application is served by FrankenPHP, you may leave the `MERCURE_URL` and `MERCURE_PUBLIC_URL` environment variables empty. The plugin then publishes updates directly to the hub, without any HTTP request, and browsers subscribe to `/.well-known/mercure` on your application's domain.
+
+Publishing directly to the built-in hub is only possible from requests served by FrankenPHP. To broadcast events from other processes, such as CakePHP shell commands or queue workers, configure the URL of the hub:
+
+```ini
+MERCURE_URL="${APP_FULL_BASE_URL}/.well-known/mercure"
+```
+
+Resolving the broadcaster without a `url` never fails — even outside FrankenPHP, for example in the CLI. The failure surfaces at broadcast time with an error pointing at the missing `url` option.
+
+<a name="mercure-synchronous-broadcasting"></a>
+#### Synchronous Broadcasting
+
+Unlike other drivers, the Mercure driver broadcasts events immediately instead of queueing them, so it doesn't require a queue worker. Publishing an update is fast, since the hub dispatches it to subscribers asynchronously. To broadcast events using your [queue](#broadcast-queue) instead, set the `MERCURE_ASYNC` environment variable to `true`:
+
+```ini
+MERCURE_ASYNC=true
+```
+
+Since queue workers publish updates over HTTP, `MERCURE_ASYNC` requires the `MERCURE_URL` environment variable. When using FrankenPHP's built-in hub, set it to the URL of the hub, [as described above](#mercure-frankenphp).
+
+#### Mercure Configuration Options
+
+| Key | Description |
+|-----|-------------|
+| `url` | Mercure hub URL (publish endpoint). Leave empty for FrankenPHP built-in hub. |
+| `public_url` | Public URL of the hub used for cookie domain validation. Defaults to `url`. |
+| `secret` | Shared secret for signing subscriber JWTs (HMAC). At least 32 bytes for HS256. |
+| `subscribe_secret` | Override the subscriber-side secret (takes precedence over `secret`). |
+| `publish_secret` | Override the publish-side secret (takes precedence over `secret`). |
+| `encryption_key` | Base64-encoded 32-byte key for end-to-end encrypted channels. |
+| `claims` | Additional JWT claims (`iss`, `aud`, `client_id`). |
+| `subscribe_expiration` | Subscriber token lifetime in minutes (default: `5`). |
+| `publish_expiration` | Publish token lifetime in minutes (default: hub default). |
+| `cookie_name` | Custom authorization cookie name. Must not use `__Secure-` or `__Host-` prefix over plain HTTP. |
+| `topic_prefix` | Prefix for Mercure topics (default: `https://crustum.cake/echo/`). |
+| `client_events` | Enable client events / whisper topics (default: `true`). |
+| `client_options` | Symfony HTTP client options passed to the hub's HTTP client. |
+| `async` | Queue events instead of broadcasting synchronously (default: `false`). Requires `url`. |
+
 <a name="client-side-installation"></a>
 ## Client Side Installation
 
@@ -228,7 +346,7 @@ npm install --save-dev laravel-echo pusher-js
 <a name="client-pusher-channels"></a>
 #### Pusher Channels
 
-Once Echo is installed, you are ready to create a fresh Echo instance in your application's JavaScript. A great place to do this is at the bottom of the `resources/js/bootstrap.js` file:
+Once Echo is installed, you are ready to create a fresh Echo instance in your application's JavaScript. A great place to do this is at the bottom of the `resources/js/app.js` file:
 
 ```js
 import Echo from 'laravel-echo';
@@ -260,6 +378,53 @@ MIX_PUSHER_APP_CLUSTER="${PUSHER_APP_CLUSTER}"
 ```
 
 Once you have adjusted the Echo configuration according to your application's needs, you may compile your application's assets.
+
+<a name="mercure-eventsource"></a>
+#### Mercure (EventSource)
+
+When using the Mercure driver, the client connects via the browser's native `EventSource` API. Laravel Echo does not ship a Mercure broadcaster, so you subscribe to topics manually:
+
+```js
+const hubUrl = 'https://hub.example.com/.well-known/mercure';
+const topicPrefix = 'https://crustum.cake/echo/';
+
+// Fetch the authorization cookie first (POST to /broadcasting/auth)
+const authResponse = await fetch('/broadcasting/auth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ 'channel_names[]': 'private-orders.1' }),
+    credentials: 'same-origin',
+});
+
+// The hub sets the mercureAuthorization cookie from the response.
+// Open the EventSource with the authorized topics:
+const url = new URL(hubUrl);
+url.searchParams.append('topic', topicPrefix + 'channel/' + encodeURIComponent('private-orders.1'));
+
+const es = new EventSource(url, { withCredentials: true });
+es.onmessage = (e) => {
+    const data = JSON.parse(e.data);
+    console.log(data.event, data.payload);
+};
+```
+
+For client events (whisper), the subscriber publishes to the whisper topic:
+
+```js
+// Publish a client event via POST to the Mercure hub
+const whisperTopic = topicPrefix + 'whisper/' + encodeURIComponent('private-orders.1');
+await fetch(hubUrl, {
+    method: 'POST',
+    headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Authorization': 'Bearer <publish-jwt>',
+    },
+    body: new URLSearchParams({
+        'topic': whisperTopic,
+        'data': JSON.stringify({ event: 'typing', payload: { user: 'Ada' } }),
+    }),
+});
+```
 
 <a name="concept-overview"></a>
 ## Concept Overview
@@ -510,6 +675,30 @@ class ServerCreated implements BroadcastableInterface, QueueableInterface
 }
 ```
 
+<a name="delete-when-missing-models"></a>
+#### Delete When Missing Models
+
+By default, broadcast jobs are deleted when the models referenced in the event payload are no longer found (e.g., the entity was deleted between dispatch and processing). You may disable this behavior by setting `$deleteWhenMissingModels` to `false` on your event class, which causes the job to be requeued instead of discarded:
+
+```php
+use Crustum\Broadcasting\Event\BroadcastableInterface;
+use Crustum\Broadcasting\Event\QueueableInterface;
+
+class OrderShipped implements BroadcastableInterface, QueueableInterface
+{
+    public bool $deleteWhenMissingModels = false;
+
+    public function broadcastChannel(): Channel|array
+    {
+        return new PrivateChannel('orders.' . $this->order->id);
+    }
+
+    // ...
+}
+```
+
+When `true` (the default), the job is deleted on missing models. When `false`, it is requeued for later processing.
+
 <a name="broadcast-conditions"></a>
 ### Broadcast Conditions
 
@@ -543,14 +732,21 @@ To create a custom queue adapter, implement `QueueAdapterInterface`:
 ```php
 class CustomQueueAdapter implements QueueAdapterInterface
 {
-    public function push(string $jobClass, array $data = [], array $options = []): bool
+    public function push(string $jobClass, array $data = [], array $options = []): void
     {
-        return true;
+        // Enqueue $jobClass with $data ...
     }
 
     public function getUniqueId(string $eventName, string $type, array $data = []): string
     {
         return uniqid($eventName . '_' . $type);
+    }
+
+    public function isDuplicate(string $jobClass, array $data = [], array $options = []): bool
+    {
+        // Return true when an identical unique job is already queued,
+        // so Broadcasting can dispatch the `Broadcasting.uniqueSkipped` event.
+        return false;
     }
 }
 ```
@@ -689,6 +885,136 @@ Ensure the plugin is loaded so bootstrap still initializes broadcasters and incl
 
 The plugin provides a `BroadcastingAuthController` that handles these authorization requests. You may customize this controller by extending it or by defining your own routes.
 
+<a name="csrf-and-channel-authorization"></a>
+### CSRF and Channel Authorization
+
+Echo (and other Pusher-compatible clients) authorize private and presence channels with an HTTP `POST` to `/broadcasting/auth` (and optionally `/broadcasting/user-auth`). Those requests typically send the session cookie for identity, but **do not** send a CakePHP CSRF form token.
+
+CakePHP does not provide Laravel-style per-route `withoutMiddleware(...)`. CSRF is usually registered once on the application middleware queue (or applied to a broad routing scope). The Broadcasting plugin therefore **does not** disable CSRF itself — the **host application** must exclude the auth endpoints when CSRF is enabled.
+
+> [!IMPORTANT]
+> If `CsrfProtectionMiddleware` (or `SessionCsrfProtectionMiddleware`) runs for `/broadcasting/auth` without a skip, Echo channel authorization will fail with CSRF / 403 errors even when the user is logged in and channel callbacks are correct.
+
+#### Recommended: `skipCheckCallback` on global CSRF
+
+When CSRF is added in `Application::middleware()`, skip the Broadcasting auth actions:
+
+```php
+use Cake\Http\Middleware\CsrfProtectionMiddleware;
+use Cake\Http\MiddlewareQueue;
+
+public function middleware(MiddlewareQueue $middlewareQueue): MiddlewareQueue
+{
+    $csrf = new CsrfProtectionMiddleware();
+    $csrf->skipCheckCallback(function ($request) {
+        if ($request->getParam('plugin') !== 'Crustum/Broadcasting') {
+            return false;
+        }
+
+        return in_array($request->getParam('action'), ['auth', 'userAuth'], true);
+    });
+
+    $middlewareQueue
+        ->add(new \Cake\Routing\Middleware\RoutingMiddleware($this))
+        ->add($csrf);
+
+    return $middlewareQueue;
+}
+```
+
+#### Alternative: scoped CSRF (do not apply to Broadcasting)
+
+Register CSRF and apply it only to scopes that need form protection; leave the Broadcasting plugin routes outside that scope:
+
+```php
+$routes->registerMiddleware('csrf', new CsrfProtectionMiddleware());
+
+$routes->scope('/', function (RouteBuilder $routes): void {
+    $routes->applyMiddleware('csrf');
+});
+```
+
+Do **not** call `$builder->applyMiddleware('csrf')` inside the `Crustum/Broadcasting` plugin route group if you use this pattern.
+
+#### What still protects auth
+
+Skipping CSRF on these endpoints matches the usual realtime stack. Authorization still depends on:
+
+1. Session / Authentication identity on the request
+2. Channel callbacks (or channel classes) in `config/channels.php`
+3. For WebSocket Origin / CORS on the realtime server — configure the server (for example BlazeCast `allowed_origins`), not CSRF middleware
+
+<a name="encrypted-channels"></a>
+<a name="encrypted-private-channels"></a>
+### Encrypted Private Channels
+
+Private channels ensure that only authorized users may listen on a channel. However, the event data itself still passes through your broadcasting service in plain text. When using Pusher Channels or Mercure, you may use end-to-end encrypted private channels so that only your application and its authorized clients are able to read the event's data.
+
+To get started, configure an encryption key for [Pusher Channels](#pusher-encrypted-private-channels) or [Mercure](#mercure). Then, return an instance of `EncryptedPrivateChannel` from your event's `broadcastChannel` method:
+
+```php
+use Crustum\Broadcasting\Channel\EncryptedPrivateChannel;
+
+public function broadcastChannel(): Channel|array
+{
+    return new EncryptedPrivateChannel('orders.' . $this->order->id);
+}
+```
+
+Encrypted private channels are authorized exactly like private channels, so an `orders.{orderId}` authorization callback in your application's `config/channels.php` file will also authorize the encrypted `orders.1` channel.
+
+In your JavaScript application, you may subscribe to the channel using Echo's `encryptedPrivate` method:
+
+```js
+Echo.encryptedPrivate(`orders.${orderId}`)
+    .listen('OrderShipmentStatusUpdated', (e) => {
+        console.log(e.order);
+    });
+```
+
+When using Pusher Channels, the default `pusher-js` build does not include the code needed to decrypt messages. Instead, you should import the `with-encryption` build when configuring Echo:
+
+```js
+import Pusher from 'pusher-js/with-encryption';
+window.Pusher = Pusher;
+```
+
+> [!NOTE]
+> The Pusher SDK encrypts each channel separately: broadcast to a single encrypted channel per call. Multi-channel fan-out and bulk batches fall back to one request per encrypted channel automatically.
+
+#### Mercure Encrypted Channels
+
+When a channel uses the `private-encrypted-` prefix, its payload is encrypted on the server before publishing and decrypted by the subscriber using a JSON Web Key (JWK) exchanged during authorization.
+
+> [!NOTE]
+> Mercure encrypted channels require `web-token/jwt-library` and an `encryption_key` configuration value.
+
+During authorization (`/broadcasting/auth`), the response for an encrypted channel includes the JWK the subscriber needs to decrypt updates:
+
+```json
+{
+    "channel_names": [
+        {
+            "name": "private-encrypted-orders.1",
+            "jwk": {
+                "kty": "oct",
+                "k": "base64-encoded-key",
+                "alg": "dir",
+                "enc": "A256GCM"
+            }
+        }
+    ]
+}
+```
+
+The `encryption_key` must be a base64-encoded 32-byte key. Generate one with:
+
+```bash
+php -r "echo base64_encode(random_bytes(32));"
+```
+
+Do **not** route the hub's authorization cookie through encrypted-cookie middleware: encrypting the raw JWT produces a value the hub can never verify.
+
 <a name="broadcasting-events"></a>
 ## Broadcasting Events
 
@@ -815,6 +1141,118 @@ Broadcasting::to('orders.' . $order->id)
     ->send();
 ```
 
+<a name="bulk-broadcasting"></a>
+### Bulk Broadcasting
+
+Use `Broadcasting::bulk()` when each recipient needs a **different** payload (or event). Same-event fan-out to many channels already uses a single `trigger()` call; bulk is for personalized messages.
+
+Each broadcaster driver implements `bulkBroadcast()` with driver-specific optimizations:
+
+| Driver | Strategy | Batch limit |
+|--------|----------|-------------|
+| Pusher | `triggerBatch` API | Configurable via `bulk.max_batch_size` (default 100) |
+| Redis | One Lua `eval` with channel/message pairs | Configurable via `bulk.max_batch_size` (default 100) |
+| Mercure | Groups items by payload into multi-topic publishes | Configurable via chunk size (default 100) |
+| Log | Single summary `Log::info` line | Unlimited |
+
+#### Synchronous bulk
+
+Pass an array of broadcastable event objects or flat specs `{channel, event, data, socket?}`:
+
+```php
+use Crustum\Broadcasting\Broadcasting;
+
+// Using broadcastable event objects
+$events = [];
+foreach ($students as $student) {
+    $events[] = new CourseProgressChangedEvent($course->id, $student->id, $student->progress);
+}
+
+Broadcasting::bulk($events);
+
+// Using flat specs
+Broadcasting::bulk([
+    [
+        'channel' => 'private-user.1',
+        'event' => 'NotificationReceived',
+        'data' => ['title' => 'Hello'],
+    ],
+    [
+        'channel' => 'private-user.2',
+        'event' => 'NotificationReceived',
+        'data' => ['title' => 'Hi'],
+    ],
+]);
+```
+
+You may specify a connection and chunk size:
+
+```php
+Broadcasting::bulk($events, 'pusher', 50);
+```
+
+#### Queued bulk
+
+Queue large fan-outs with `queueBulk()`. Items are normalized to flat arrays before enqueue so workers do not need to unserialize application event classes. Each chunk becomes one `BulkBroadcastJob`:
+
+```php
+Broadcasting::queueBulk($events, 'default', [
+    'queue' => 'broadcasting',
+    'chunkSize' => 100,
+]);
+```
+
+#### Driver details
+
+**Pusher** batches items into `triggerBatch` calls. Each chunk is sent as a single HTTP request to the Pusher API. Batch size has two ceilings, both defaulting to 100: the `bulk.max_batch_size` connection config is the hard ceiling per `batch_events` call, and the `chunkSize` argument of `Broadcasting::bulk()` / `bulkBroadcast()` (default 100) is a caller ceiling at or below it. The effective batch size is the smaller of the two, so an explicit chunk size above the config ceiling is capped. Warning: hosted Pusher `batch_events` accepts at most 10 events per request — when targeting hosted Pusher, set `max_batch_size=10` (and the bulk chunk size accordingly). Self-hosted setups that accept larger batches must raise both:
+
+```php
+'pusher' => [
+    'className' => 'Crustum/Broadcasting.Pusher',
+    // ...
+    'bulk' => [
+        'max_batch_size' => 200,
+    ],
+],
+```
+
+```php
+Broadcasting::bulk($events, 'pusher', 200);
+```
+
+**Redis** publishes all channel/message pairs in a single Lua `eval` call per chunk, minimizing round-trips. The Lua script iterates ARGV in pairs (channel, message) and calls `redis.call('publish', ...)` for each.
+
+**Log** writes each item individually via `logBroadcast()` and then a single summary line with the full batch JSON.
+
+**Mercure** groups items by event name and payload into multi-topic publishes. The Mercure spec allows multiple `topic` parameters per POST, so items with identical event and data collapse into a single HTTP request regardless of channel count. Public and guarded channels are published separately. Encrypted channels are published individually since each needs its own JWE.
+
+#### Testing bulk broadcasts
+
+In tests, the `BroadcastingTrait` captures bulk jobs in the `TestQueueAdapter`. Assert queued bulk jobs with:
+
+```php
+public function testBulkNotificationQueued(): void
+{
+    Broadcasting::queueBulk([
+        ['channel' => 'private-user.1', 'event' => 'Notify', 'data' => ['msg' => 'Hi']],
+        ['channel' => 'private-user.2', 'event' => 'Notify', 'data' => ['msg' => 'Hey']],
+    ]);
+
+    $this->assertBulkBroadcastQueued();
+    $this->assertBulkBroadcastQueuedCount(1);
+    $this->assertBulkBroadcastQueuedEvent('Notify');
+    $this->assertBulkBroadcastQueuedToChannel('private-user.1', 'Notify');
+}
+```
+
+Retrieve flattened items from queued bulk jobs:
+
+```php
+$items = $this->getQueuedBulkBroadcastItems();
+$this->assertCount(2, $items);
+$this->assertSame('private-user.1', $items[0]['channel']);
+```
+
 <a name="receiving-broadcasts"></a>
 ## Receiving Broadcasts
 
@@ -889,12 +1327,14 @@ Echo.channel('orders')
     });
 ```
 
-<a name="using-react-or-vue"></a>
-### Using React or Vue
+<a name="using-react-vue-or-svelte"></a>
+### Using React, Vue, or Svelte
 
-Laravel Echo includes React and Vue hooks that make it painless to listen for events. To get started, invoke the `useEcho` hook, which is used to listen for private events. The `useEcho` hook will automatically leave channels when the consuming component is unmounted:
+Laravel Echo includes React, Vue, and Svelte hooks that make it painless to listen for events. To get started, invoke the `useEcho` hook, which is used to listen for private events. The `useEcho` hook will automatically leave channels when the consuming component is unmounted:
 
-```js tab=React
+::: code-group
+
+```js [React]
 import { useEcho } from "@laravel/echo-react";
 
 useEcho(
@@ -906,7 +1346,7 @@ useEcho(
 );
 ```
 
-```vue tab=Vue
+```vue [Vue]
 <script setup lang="ts">
 import { useEcho } from "@laravel/echo-vue";
 
@@ -919,6 +1359,22 @@ useEcho(
 );
 </script>
 ```
+
+```svelte [Svelte]
+<script>
+import { useEcho } from "@laravel/echo-svelte";
+
+useEcho(
+    `orders.${orderId}`,
+    "OrderShipmentStatusUpdated",
+    (e) => {
+        console.log(e.order);
+    },
+);
+</script>
+```
+
+:::
 
 You may listen to multiple events by providing an array of events to `useEcho`:
 
@@ -954,7 +1410,9 @@ useEcho<OrderData>(`orders.${orderId}`, "OrderShipmentStatusUpdated", (e) => {
 
 The `useEcho` hook will automatically leave channels when the consuming component is unmounted; however, you may utilize the returned functions to manually stop / start listening to channels programmatically when necessary:
 
-```js tab=React
+::: code-group
+
+```js [React]
 import { useEcho } from "@laravel/echo-react";
 
 const { leaveChannel, leave, stopListening, listen } = useEcho(
@@ -978,7 +1436,7 @@ leaveChannel();
 leave();
 ```
 
-```vue tab=Vue
+```vue [Vue]
 <script setup lang="ts">
 import { useEcho } from "@laravel/echo-vue";
 
@@ -1004,12 +1462,35 @@ leave();
 </script>
 ```
 
+```svelte [Svelte]
+<script>
+import { useEcho } from "@laravel/echo-svelte";
+
+const { leaveChannel, leave, stopListening, listen } = useEcho(
+    `orders.${orderId}`,
+    "OrderShipmentStatusUpdated",
+    (e) => {
+        console.log(e.order);
+    },
+);
+
+stopListening();
+listen();
+leaveChannel();
+leave();
+</script>
+```
+
+:::
+
 <a name="react-vue-connecting-to-public-channels"></a>
 #### Connecting to Public Channels
 
 To connect to a public channel, you may use the `useEchoPublic` hook:
 
-```js tab=React
+::: code-group
+
+```js [React]
 import { useEchoPublic } from "@laravel/echo-react";
 
 useEchoPublic("posts", "PostPublished", (e) => {
@@ -1017,7 +1498,7 @@ useEchoPublic("posts", "PostPublished", (e) => {
 });
 ```
 
-```vue tab=Vue
+```vue [Vue]
 <script setup lang="ts">
 import { useEchoPublic } from "@laravel/echo-vue";
 
@@ -1027,12 +1508,26 @@ useEchoPublic("posts", "PostPublished", (e) => {
 </script>
 ```
 
+```svelte [Svelte]
+<script>
+import { useEchoPublic } from "@laravel/echo-svelte";
+
+useEchoPublic("posts", "PostPublished", (e) => {
+    console.log(e.post);
+});
+</script>
+```
+
+:::
+
 <a name="react-vue-connecting-to-presence-channels"></a>
 #### Connecting to Presence Channels
 
 To connect to a presence channel, you may use the `useEchoPresence` hook:
 
-```js tab=React
+::: code-group
+
+```js [React]
 import { useEchoPresence } from "@laravel/echo-react";
 
 useEchoPresence("posts", "PostPublished", (e) => {
@@ -1040,7 +1535,7 @@ useEchoPresence("posts", "PostPublished", (e) => {
 });
 ```
 
-```vue tab=Vue
+```vue [Vue]
 <script setup lang="ts">
 import { useEchoPresence } from "@laravel/echo-vue";
 
@@ -1050,12 +1545,26 @@ useEchoPresence("posts", "PostPublished", (e) => {
 </script>
 ```
 
+```svelte [Svelte]
+<script>
+import { useEchoPresence } from "@laravel/echo-svelte";
+
+useEchoPresence("posts", "PostPublished", (e) => {
+    console.log(e.post);
+});
+</script>
+```
+
+:::
+
 <a name="react-vue-connection-status"></a>
 #### Connection Status
 
 You may retrieve the current WebSocket connection status using the `useConnectionStatus` hook, which provides reactive status that automatically updates when the connection state changes:
 
-```js tab=React
+::: code-group
+
+```js [React]
 import { useConnectionStatus } from "@laravel/echo-react";
 
 function ConnectionIndicator() {
@@ -1065,7 +1574,7 @@ function ConnectionIndicator() {
 }
 ```
 
-```vue tab=Vue
+```vue [Vue]
 <script setup lang="ts">
 import { useConnectionStatus } from "@laravel/echo-vue";
 
@@ -1077,6 +1586,18 @@ const status = useConnectionStatus();
 </template>
 ```
 
+```svelte [Svelte]
+<script>
+import { useConnectionStatus } from "@laravel/echo-svelte";
+
+const status = useConnectionStatus();
+</script>
+
+<div>Connection: {status()}</div>
+```
+
+:::
+
 The possible status values are:
 
 - `connected` — Successfully connected to the WebSocket server.
@@ -1084,6 +1605,47 @@ The possible status values are:
 - `reconnecting` — Attempting to reconnect after a disconnection.
 - `disconnected` — Not connected and not attempting to reconnect.
 - `failed` — Connection failed and won't retry.
+
+<a name="react-vue-socket-id"></a>
+#### Socket ID
+
+You may retrieve the current WebSocket socket ID using the `useSocketId` hook, which provides a reactive value that automatically updates when the connection reconnects with a new socket ID:
+
+::: code-group
+
+```js [React]
+import { useSocketId } from "@laravel/echo-react";
+
+function SocketIndicator() {
+    const socketId = useSocketId();
+
+    return <div>Socket ID: {socketId}</div>;
+}
+```
+
+```vue [Vue]
+<script setup lang="ts">
+import { useSocketId } from "@laravel/echo-vue";
+
+const socketId = useSocketId();
+</script>
+
+<template>
+    <div>Socket ID: {{ socketId }}</div>
+</template>
+```
+
+```svelte [Svelte]
+<script>
+import { useSocketId } from "@laravel/echo-svelte";
+
+const socketId = useSocketId();
+</script>
+
+<div>Socket ID: {socketId()}</div>
+```
+
+:::
 
 <a name="presence-channels"></a>
 ## Presence Channels
@@ -1402,6 +1964,117 @@ Echo.private(`App.Model.Entity.User.${userId}`)
 ```
 
 In this example, all notifications sent to `App\Model\Entity\User` instances via the `broadcast` channel would be received by the callback. A channel authorization callback for the `App.Model.Entity.User.{id}` channel is included in your application's `config/channels.php` file.
+
+<a name="notifications-using-react-vue-or-svelte"></a>
+### Using React, Vue, or Svelte
+
+Laravel Echo includes React, Vue, and Svelte hooks that make it painless to listen for notifications. To get started, invoke the `useEchoNotification` hook, which is used to listen for notifications. The `useEchoNotification` hook will automatically leave channels when the consuming component is unmounted:
+
+::: code-group
+
+```js [React]
+import { useEchoNotification } from "@laravel/echo-react";
+
+useEchoNotification(
+    `App.Model.Entity.User.${userId}`,
+    (notification) => {
+        console.log(notification.type);
+    },
+);
+```
+
+```vue [Vue]
+<script setup lang="ts">
+import { useEchoNotification } from "@laravel/echo-vue";
+
+useEchoNotification(
+    `App.Model.Entity.User.${userId}`,
+    (notification) => {
+        console.log(notification.type);
+    },
+);
+</script>
+```
+
+```svelte [Svelte]
+<script>
+import { useEchoNotification } from "@laravel/echo-svelte";
+
+useEchoNotification(
+    `App.Model.Entity.User.${userId}`,
+    (notification) => {
+        console.log(notification.type);
+    },
+);
+</script>
+```
+
+:::
+
+By default, the hook listens to all notifications. To specify the notification types you would like to listen to, you can provide either a string or array of types to `useEchoNotification`:
+
+::: code-group
+
+```js [React]
+import { useEchoNotification } from "@laravel/echo-react";
+
+useEchoNotification(
+    `App.Model.Entity.User.${userId}`,
+    (notification) => {
+        console.log(notification.type);
+    },
+    'App.Notification.InvoicePaid',
+);
+```
+
+```vue [Vue]
+<script setup lang="ts">
+import { useEchoNotification } from "@laravel/echo-vue";
+
+useEchoNotification(
+    `App.Model.Entity.User.${userId}`,
+    (notification) => {
+        console.log(notification.type);
+    },
+    'App.Notification.InvoicePaid',
+);
+</script>
+```
+
+```svelte [Svelte]
+<script>
+import { useEchoNotification } from "@laravel/echo-svelte";
+
+useEchoNotification(
+    `App.Model.Entity.User.${userId}`,
+    (notification) => {
+        console.log(notification.type);
+    },
+    'App.Notification.InvoicePaid',
+);
+</script>
+```
+
+:::
+
+You may also specify the shape of the notification payload data, providing greater type safety and editing convenience:
+
+```ts
+type InvoicePaidNotification = {
+    invoice_id: number;
+    created_at: string;
+};
+
+useEchoNotification<InvoicePaidNotification>(
+    `App.Model.Entity.User.${userId}`,
+    (notification) => {
+        console.log(notification.invoice_id);
+        console.log(notification.created_at);
+        console.log(notification.type);
+    },
+    'App.Notification.InvoicePaid',
+);
+```
 
 <a name="stop-listening-for-notifications"></a>
 ### Stop Listening for Notifications
@@ -1827,6 +2500,10 @@ The `BroadcastingTrait` provides the following assertion methods for your tests:
 | `assertBroadcastQueuedToChannel(string $channel, string $event)` | Assert a broadcast was queued to a channel |
 | `assertNoBroadcastsQueued()` | Assert no broadcasts were queued |
 | `assertBroadcastQueuedCount(int $count)` | Assert the total number of queued broadcasts |
+| `assertBulkBroadcastQueued()` | Assert at least one `BulkBroadcastJob` was queued |
+| `assertBulkBroadcastQueuedCount(int $count)` | Assert the number of queued `BulkBroadcastJob`s |
+| `assertBulkBroadcastQueuedEvent(string $event)` | Assert a bulk-queued item has the event |
+| `assertBulkBroadcastQueuedToChannel(string $channel, string $event)` | Assert a bulk-queued item for channel + event |
 
 Helper methods for retrieving captured broadcasts:
 
@@ -1837,4 +2514,6 @@ Helper methods for retrieving captured broadcasts:
 | `getBroadcastsToChannel(string $channel)` | Get broadcasts sent to a channel |
 | `getBroadcastsByConnection(string $connection)` | Get broadcasts sent via a connection |
 | `getQueuedJobs()` | Get all queued jobs |
+| `getQueuedBulkBroadcastJobs()` | Get queued `BulkBroadcastJob` entries |
+| `getQueuedBulkBroadcastItems()` | Flatten items from queued bulk jobs |
 | `getQueuedBroadcastsByEvent(string $event)` | Get queued broadcasts of a specific event |

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Crustum\Broadcasting\Broadcaster;
 
 use ArrayAccess;
+use Authentication\IdentityInterface;
 use Cake\Core\Configure;
 use Cake\Datasource\EntityInterface;
 use Cake\Http\ServerRequest;
@@ -12,6 +13,9 @@ use Cake\ORM\Locator\LocatorAwareTrait;
 use Cake\Utility\Inflector;
 use Closure;
 use Crustum\Broadcasting\Channel\ChannelInterface;
+use Crustum\Broadcasting\Event\BroadcastableInterface;
+use Crustum\Broadcasting\Event\ConditionalInterface;
+use Crustum\Broadcasting\Exception\BroadcastingException;
 use Crustum\Broadcasting\Exception\InvalidChannelException;
 use Exception;
 use Psr\Http\Message\ServerRequestInterface;
@@ -74,11 +78,75 @@ abstract class BaseBroadcaster implements BroadcasterInterface
      */
     public function resolveAuthenticatedUser(ServerRequestInterface $request): ?array
     {
-        if ($this->authenticatedUserCallback instanceof Closure) {
-            return ($this->authenticatedUserCallback)($request);
+        $user = $this->retrieveUserFromRequest($request, '');
+        if ($user === null) {
+            return null;
         }
 
-        return null;
+        return $this->authenticatedUserToArray($user);
+    }
+
+    /**
+     * Convert a normalized user payload to the user-auth response shape.
+     *
+     * The registered resolver may return an entity, an `ArrayAccess`
+     * payload, or a plain array; user authentication always answers with
+     * an array carrying the broadcasting identifier (an entity broadcast
+     * identifier wins over the raw `id` field) plus the name, email,
+     * roles, and permissions when the payload provides them. Payloads
+     * without a usable identifier resolve to null.
+     *
+     * @param \Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed> $user Normalized user payload
+     * @return array{id: string|int, name?: string, email?: string, roles?: array<string>, permissions?: array<string>}|null User authentication payload or null when unusable
+     */
+    protected function authenticatedUserToArray(EntityInterface|ArrayAccess|array $user): ?array
+    {
+        $id = $this->extractUserIdCandidate($user);
+        if (!$this->isUsableUserId($id)) {
+            return null;
+        }
+
+        $payload = ['id' => is_string($id) || is_int($id) ? $id : (string)$id];
+
+        $name = $this->userFieldValue($user, 'name')
+            ?? $this->userFieldValue($user, 'full_name')
+            ?? $this->userFieldValue($user, 'username');
+        if (is_string($name) && $name !== '') {
+            $payload['name'] = $name;
+        }
+
+        $email = $this->userFieldValue($user, 'email');
+        if (is_string($email) && $email !== '') {
+            $payload['email'] = $email;
+        }
+
+        foreach (['roles', 'permissions'] as $key) {
+            $value = $this->userFieldValue($user, $key);
+            if (is_array($value)) {
+                $payload[$key] = $value;
+            }
+        }
+
+        return $payload;
+    }
+
+    /**
+     * Read a field from a normalized user payload.
+     *
+     * Entities read through `get()`, array and `ArrayAccess` payloads
+     * through offset access; missing fields resolve to null.
+     *
+     * @param \Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed> $user Normalized user payload
+     * @param string $key Field name
+     * @return mixed Field value or null when absent
+     */
+    protected function userFieldValue(EntityInterface|ArrayAccess|array $user, string $key): mixed
+    {
+        if ($user instanceof EntityInterface) {
+            return $user->get($key);
+        }
+
+        return $user[$key] ?? null;
     }
 
     /**
@@ -237,7 +305,7 @@ abstract class BaseBroadcaster implements BroadcasterInterface
      * @param string $pattern Channel pattern (e.g., 'orders.{order}')
      * @param string $channel Channel name (e.g., 'orders.123')
      * @return \Cake\Datasource\EntityInterface Resolved model entity
-     * @throws \Exception
+     * @throws \Crustum\Broadcasting\Exception\BroadcastingException When the pattern declares no model parameter
      */
     protected function resolveModelFromChannel(string $pattern, string $channel): EntityInterface
     {
@@ -249,7 +317,7 @@ abstract class BaseBroadcaster implements BroadcasterInterface
             }
         }
 
-        throw new Exception("Channel class requires a model parameter in pattern (e.g., 'orders.{order}'), but pattern '{$pattern}' has none. Use closures for simple channels without parameters.");
+        throw new BroadcastingException("Channel class requires a model parameter in pattern (e.g., 'orders.{order}'), but pattern '{$pattern}' has none. Use closures for simple channels without parameters.", 400);
     }
 
     /**
@@ -317,16 +385,30 @@ abstract class BaseBroadcaster implements BroadcasterInterface
     /**
      * Retrieve user from request.
      *
+     * A user resolver registered via `registerUserResolver()` takes
+     * precedence; the request identity attribute is the fallback when no
+     * resolver is registered or the resolver resolves to no usable user.
+     * Both sources are normalized through `normalizeChannelUser()`, so
+     * channel callbacks and driver presence/user authentication always
+     * see the same user.
+     *
      * @param \Psr\Http\Message\ServerRequestInterface $request HTTP request
      * @param string $channel Channel name
-     * @return mixed User instance or null
+     * @return mixed Normalized user or null
      */
     protected function retrieveUserFromRequest(
         ServerRequestInterface $request,
         string $channel,
     ): mixed {
+        if ($this->authenticatedUserCallback instanceof Closure) {
+            $user = $this->normalizeChannelUser(($this->authenticatedUserCallback)($request));
+            if ($user !== null) {
+                return $user;
+            }
+        }
+
         if ($request instanceof ServerRequest) {
-            return $this->retrieveUserFromCakeRequest($request);
+            return $this->normalizeChannelUser($this->retrieveUserFromCakeRequest($request));
         }
 
         return null;
@@ -340,11 +422,88 @@ abstract class BaseBroadcaster implements BroadcasterInterface
      */
     protected function retrieveUserFromCakeRequest(ServerRequest $request): mixed
     {
-        if ($request->getAttribute('identity')) {
-            return $request->getAttribute('identity')->getOriginalData();
+        $identity = $request->getAttribute('identity');
+
+        if (
+            $identity instanceof IdentityInterface ||
+            (is_object($identity) && method_exists($identity, 'getOriginalData'))
+        ) {
+            return $identity->getOriginalData();
+        }
+
+        if ($identity instanceof EntityInterface || $identity instanceof ArrayAccess || is_array($identity)) {
+            return $identity;
         }
 
         return null;
+    }
+
+    /**
+     * Normalize a resolved user payload for channel authorization.
+     *
+     * Identity wrappers unwrap to their original data. Only entity,
+     * `ArrayAccess`, and array payloads carrying a scalar non-empty
+     * `id` (or, for entities, a scalar non-empty broadcast identifier)
+     * count as a user; anything else is treated as no user so callers
+     * fall back or deny instead of warning on a missing `id` or
+     * minting grants for an empty identity.
+     *
+     * @param mixed $user Resolved user payload
+     * @return \Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed>|null Normalized user or null
+     */
+    protected function normalizeChannelUser(mixed $user): EntityInterface|ArrayAccess|array|null
+    {
+        while ($user instanceof IdentityInterface) {
+            $user = $user->getOriginalData();
+        }
+
+        if ($user instanceof EntityInterface || is_array($user) || $user instanceof ArrayAccess) {
+            return $this->isUsableUserId($this->extractUserIdCandidate($user)) ? $user : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * Extract the raw candidate identifier from a user payload.
+     *
+     * An entity broadcast identifier wins when usable; entities
+     * otherwise read `id` via `get()`, while array and `ArrayAccess`
+     * payloads use the `$user['id']` offset access `formatUserData()`
+     * uses. Callers gate the result through `isUsableUserId()`.
+     *
+     * @param mixed $user User payload
+     * @return mixed Raw candidate identifier or null
+     */
+    protected function extractUserIdCandidate(mixed $user): mixed
+    {
+        if ($user instanceof EntityInterface && method_exists($user, 'getBroadcastIdentifier')) {
+            $identifier = $user->getBroadcastIdentifier();
+            if ($this->isUsableUserId($identifier)) {
+                return $identifier;
+            }
+        }
+
+        if ($user instanceof EntityInterface) {
+            return $user->get('id');
+        }
+
+        if (is_array($user) || $user instanceof ArrayAccess) {
+            return $user['id'] ?? null;
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether a value can serve as a broadcasting user identifier.
+     *
+     * @param mixed $id Candidate identifier
+     * @return bool True for a scalar, non-boolean, non-empty identifier
+     */
+    protected function isUsableUserId(mixed $id): bool
+    {
+        return is_scalar($id) && !is_bool($id) && (string)$id !== '';
     }
 
     /**
@@ -374,12 +533,159 @@ abstract class BaseBroadcaster implements BroadcasterInterface
     }
 
     /**
+     * Broadcast multiple personalized messages.
+     *
+     * Default implementation loops single `broadcast()` calls so Log, Null,
+     * Redis, and test drivers work without a special batch path.
+     *
+     * @param array<mixed> $broadcasts Event objects or flat broadcast specs
+     * @param int $chunkSize Max items per driver batch (unused by default loop)
+     * @return void
+     */
+    public function bulkBroadcast(array $broadcasts, int $chunkSize = 100): void
+    {
+        $normalized = $this->normalizeBulkBroadcasts($broadcasts);
+
+        foreach ($normalized as $item) {
+            $payload = $item['data'];
+            if ($item['socket'] !== null) {
+                $payload['socket'] = $item['socket'];
+            }
+
+            $this->broadcast([$item['channel']], $item['event'], $payload);
+        }
+    }
+
+    /**
+     * Normalize bulk broadcasts to flat specs.
+     *
+     * Expands multi-channel events and skips conditional events that
+     * return false from `broadcastWhen()`.
+     *
+     * @param array<mixed> $broadcasts Event objects or flat broadcast specs
+     * @return list<array{channel: string, event: string, data: array<string, mixed>, socket: string|null}>
+     */
+    public function normalizeBulkBroadcasts(array $broadcasts): array
+    {
+        $normalized = [];
+
+        foreach ($broadcasts as $broadcast) {
+            if ($broadcast instanceof BroadcastableInterface) {
+                foreach ($this->eventToBulkItems($broadcast) as $item) {
+                    $normalized[] = $item;
+                }
+
+                continue;
+            }
+
+            if (!is_array($broadcast)) {
+                throw new BroadcastingException(
+                    'Bulk broadcast items must be BroadcastableInterface instances or arrays.',
+                    500,
+                );
+            }
+
+            $normalized[] = $this->normalizeFlatBulkItem($broadcast);
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * Convert a broadcastable event into one flat item per channel.
+     *
+     * @param \Crustum\Broadcasting\Event\BroadcastableInterface $event Event object
+     * @return list<array{channel: string, event: string, data: array<string, mixed>, socket: string|null}>
+     */
+    protected function eventToBulkItems(BroadcastableInterface $event): array
+    {
+        if ($event instanceof ConditionalInterface && !$event->broadcastWhen()) {
+            return [];
+        }
+
+        $channels = $event->broadcastChannel();
+        $channelArray = is_array($channels) ? $channels : [$channels];
+        $eventName = $event->broadcastEvent();
+        $data = $event->broadcastData() ?? [];
+        $socket = $event->broadcastSocket();
+
+        $results = [];
+        foreach ($channelArray as $channel) {
+            $results[] = [
+                'channel' => $channel->getName(),
+                'event' => $eventName,
+                'data' => $data,
+                'socket' => $socket,
+            ];
+        }
+
+        return $results;
+    }
+
+    /**
+     * Normalize a flat bulk broadcast array.
+     *
+     * @param array<string, mixed> $broadcast Flat broadcast spec
+     * @return array{channel: string, event: string, data: array<string, mixed>, socket: string|null}
+     */
+    protected function normalizeFlatBulkItem(array $broadcast): array
+    {
+        if (!isset($broadcast['channel'], $broadcast['event'])) {
+            throw new BroadcastingException(
+                'Flat bulk broadcast items require channel and event keys.',
+                500,
+            );
+        }
+
+        $data = $broadcast['data'] ?? [];
+        if (!is_array($data)) {
+            throw new BroadcastingException(
+                'Flat bulk broadcast data must be an array when provided.',
+                500,
+            );
+        }
+
+        $socket = $broadcast['socket'] ?? null;
+        if ($socket !== null && !is_string($socket)) {
+            throw new BroadcastingException(
+                'Flat bulk broadcast socket must be a string or null.',
+                500,
+            );
+        }
+
+        return [
+            'channel' => (string)$broadcast['channel'],
+            'event' => (string)$broadcast['event'],
+            'data' => $data,
+            'socket' => $socket,
+        ];
+    }
+
+    /**
      * Get channel name from request.
+     *
+     * Non-string `channel_name` values (for example arrays from crafted
+     * request bodies) resolve to null; callers that must reject them with a
+     * dedicated error (e.g. Pusher `auth()` with a 403) should inspect
+     * `getRawChannelNameFromRequest()` first.
      *
      * @param \Psr\Http\Message\ServerRequestInterface $request HTTP request
      * @return string|null
      */
     protected function getChannelNameFromRequest(ServerRequestInterface $request): ?string
+    {
+        $value = $this->getRawChannelNameFromRequest($request);
+
+        return is_string($value) ? $value : null;
+    }
+
+    /**
+     * Get the raw channel_name value from the request body without type coercion.
+     *
+     * @param \Psr\Http\Message\ServerRequestInterface $request HTTP request
+     * @return mixed Raw `channel_name` value or null when absent
+     */
+    protected function getRawChannelNameFromRequest(ServerRequestInterface $request): mixed
     {
         $body = $request->getParsedBody();
 
@@ -398,11 +704,16 @@ abstract class BaseBroadcaster implements BroadcasterInterface
      */
     protected function formatUserData(EntityInterface|ArrayAccess|array $user): array
     {
+        $id = $this->extractUserIdCandidate($user);
+        if (!$this->isUsableUserId($id)) {
+            $id = $user['id'] ?? null;
+        }
+
         return [
-            'id' => $user['id'],
+            'id' => $id,
             'user_info' => [
-                'id' => $user['id'],
-                'name' => $user['full_name'] ?? $user['username'] ?? 'User',
+                'id' => $id,
+                'name' => $user['full_name'] ?? $user['username'] ?? $user['name'] ?? 'User',
             ],
         ];
     }

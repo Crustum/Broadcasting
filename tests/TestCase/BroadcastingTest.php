@@ -17,12 +17,16 @@ use Crustum\Broadcasting\PendingBroadcast;
 use Crustum\Broadcasting\Queue\QueueAdapterInterface;
 use Crustum\Broadcasting\Registry\BroadcasterRegistry;
 use Crustum\Broadcasting\Test\TestApp\Event\TestBroadcastableClass;
+use Crustum\Broadcasting\Test\TestCase\Broadcaster\CapturingMercureBroadcaster;
 use Crustum\Broadcasting\Test\TestCase\Broadcaster\FailingLogBroadcaster;
 use Crustum\Broadcasting\TestSuite\BroadcastingTrait;
 use Crustum\Broadcasting\TestSuite\TestBroadcaster;
 use Crustum\Broadcasting\TestSuite\TestQueueAdapter;
 use Exception;
+use JMac\Testing\Double;
+use JMac\Testing\Integrations\PHPUnit\VerifiesDoubles;
 use LogicException;
+use ReflectionMethod;
 
 /**
  * Broadcasting Test
@@ -32,6 +36,7 @@ use LogicException;
 class BroadcastingTest extends TestCase
 {
     use BroadcastingTrait;
+    use VerifiesDoubles;
 
     /**
      * Clear all Broadcasting configurations
@@ -121,7 +126,7 @@ class BroadcastingTest extends TestCase
      */
     public function testSetQueueAdapter(): void
     {
-        $adapter = $this->createStub(QueueAdapterInterface::class);
+        $adapter = Double::for(QueueAdapterInterface::class);
         Broadcasting::setQueueAdapter($adapter);
 
         $this->assertSame($adapter, Broadcasting::getQueueAdapter());
@@ -425,11 +430,11 @@ class BroadcastingTest extends TestCase
      */
     public function testEventWithBroadcastableInterface(): void
     {
-        $event = $this->createStub(BroadcastableInterface::class);
-        $event->method('broadcastChannel')->willReturn(new Channel('posts'));
-        $event->method('broadcastEvent')->willReturn('PostCreated');
-        $event->method('broadcastData')->willReturn(['id' => 1]);
-        $event->method('broadcastSocket')->willReturn(null);
+        $event = Double::for(BroadcastableInterface::class);
+        $event->allows('broadcastChannel')->returns(new Channel('posts'));
+        $event->allows('broadcastEvent')->returns('PostCreated');
+        $event->allows('broadcastData')->returns(['id' => 1]);
+        $event->allows('broadcastSocket')->returns(null);
 
         $pending = Broadcasting::event($event);
 
@@ -628,6 +633,22 @@ class BroadcastingTest extends TestCase
     }
 
     /**
+     * Test bulk() defaults its chunk size to 100, matching the Pusher
+     * bulk ceiling default forwarded to bulkBroadcast().
+     *
+     * @return void
+     */
+    public function testBulkDefaultsChunkSizeToHundred(): void
+    {
+        $parameter = (new ReflectionMethod(Broadcasting::class, 'bulk'))
+            ->getParameters()[2];
+
+        $this->assertSame('chunkSize', $parameter->getName());
+        $this->assertTrue($parameter->isDefaultValueAvailable());
+        $this->assertSame(100, $parameter->getDefaultValue());
+    }
+
+    /**
      * Test queueBroadcast queues broadcast
      *
      * @return void
@@ -785,5 +806,117 @@ class BroadcastingTest extends TestCase
 
         $this->assertContains('test1', $configured);
         $this->assertContains('test2', $configured);
+    }
+
+    /**
+     * Test get falls back to null driver when Broadcasting.default is unset
+     *
+     * @return void
+     */
+    public function testGetDefaultFallsBackToNullConnection(): void
+    {
+        $this->clearBroadcastingConfigurations();
+        Configure::delete('Broadcasting.default');
+
+        Broadcasting::setConfig('null', [
+            'className' => TestBroadcaster::class,
+            'connectionName' => 'null',
+        ]);
+
+        $broadcaster = Broadcasting::get('default');
+
+        $this->assertInstanceOf(TestBroadcaster::class, $broadcaster);
+    }
+
+    /**
+     * Test queueable events on a synchronous Mercure connection send immediately.
+     *
+     * @return void
+     */
+    public function testMercureEventsAreBroadcastNow(): void
+    {
+        $capturing = new CapturingMercureBroadcaster([
+            'url' => 'https://hub.test/.well-known/mercure',
+            'secret' => str_repeat('s', 32),
+        ]);
+        Broadcasting::setConfig('default', ['className' => $capturing]);
+
+        $event = new TestBroadcastableClass();
+        $event->setEventName('MercureEvent')
+            ->setChannels(new Channel('orders'))
+            ->setData(['id' => 1])
+            ->setQueue('broadcasting');
+
+        Broadcasting::event($event);
+
+        $this->assertCount(1, $capturing->sent);
+        $this->assertSame('MercureEvent', $capturing->sent[0]['event']);
+        $this->assertSame(0, TestQueueAdapter::getQueuedJobCount());
+    }
+
+    /**
+     * Test queueable events on an async Mercure connection stay queued.
+     *
+     * @return void
+     */
+    public function testAsyncMercureEventsAreQueued(): void
+    {
+        $capturing = new CapturingMercureBroadcaster([
+            'url' => 'https://hub.test/.well-known/mercure',
+            'secret' => str_repeat('s', 32),
+            'async' => true,
+        ]);
+        Broadcasting::setConfig('default', ['className' => $capturing]);
+
+        $event = new TestBroadcastableClass();
+        $event->setEventName('MercureEvent')
+            ->setChannels(new Channel('orders'))
+            ->setData(['id' => 1])
+            ->setQueue('broadcasting');
+
+        Broadcasting::event($event);
+
+        $this->assertSame([], $capturing->sent);
+        $this->assertSame(1, TestQueueAdapter::getQueuedJobCount());
+    }
+
+    /**
+     * Test events targeting Mercure and another connection stay queued.
+     *
+     * @return void
+     */
+    public function testEventsBroadcastToMercureAndOtherConnectionsAreQueued(): void
+    {
+        $capturing = new CapturingMercureBroadcaster([
+            'url' => 'https://hub.test/.well-known/mercure',
+            'secret' => str_repeat('s', 32),
+        ]);
+        Broadcasting::setConfig('default', ['className' => $capturing]);
+        Broadcasting::setConfig('mercure', [
+            'className' => new CapturingMercureBroadcaster([
+                'url' => 'https://hub.test/.well-known/mercure',
+                'secret' => str_repeat('s', 32),
+            ]),
+        ]);
+        Broadcasting::setConfig('log', ['className' => TestBroadcaster::class]);
+
+        $event = new class extends TestBroadcastableClass {
+            /**
+             * @return list<string>
+             */
+            public function broadcastConnections(): array
+            {
+                return ['mercure', 'log'];
+            }
+        };
+        $event->setEventName('MercureEvent')
+            ->setChannels(new Channel('orders'))
+            ->setData(['id' => 1])
+            ->setQueue('broadcasting');
+
+        Broadcasting::event($event);
+
+        $this->assertSame([], $capturing->sent);
+        $this->assertSame(1, TestQueueAdapter::getQueuedJobCount());
     }
 }

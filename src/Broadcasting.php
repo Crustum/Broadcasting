@@ -3,10 +3,16 @@ declare(strict_types=1);
 
 namespace Crustum\Broadcasting;
 
+use BackedEnum;
+use Cake\Core\App;
 use Cake\Core\Configure;
 use Cake\Core\StaticConfigTrait;
+use Cake\Event\Event;
+use Cake\Event\EventManager;
 use Cake\Log\Log;
+use Crustum\Broadcasting\Broadcaster\BaseBroadcaster;
 use Crustum\Broadcasting\Broadcaster\BroadcasterInterface;
+use Crustum\Broadcasting\Broadcaster\MercureBroadcaster;
 use Crustum\Broadcasting\Broadcaster\NullBroadcaster;
 use Crustum\Broadcasting\Channel\Channel;
 use Crustum\Broadcasting\Channel\PresenceChannel;
@@ -17,6 +23,7 @@ use Crustum\Broadcasting\Event\QueueableInterface;
 use Crustum\Broadcasting\Exception\BroadcastingException;
 use Crustum\Broadcasting\Exception\InvalidBroadcasterException;
 use Crustum\Broadcasting\Job\BroadcastJob;
+use Crustum\Broadcasting\Job\BulkBroadcastJob;
 use Crustum\Broadcasting\Job\UniqueBroadcastJob;
 use Crustum\Broadcasting\Queue\CakeQueueAdapter;
 use Crustum\Broadcasting\Queue\QueueAdapterInterface;
@@ -163,35 +170,55 @@ class Broadcasting
         try {
             $registry->load($name, $config);
         } catch (Throwable $throwable) {
-            if (!array_key_exists('fallback', $config)) {
-                $registry->set($name, new NullBroadcaster());
-                trigger_error($throwable->getMessage(), E_USER_WARNING);
-
-                return;
-            }
-
-            if ($config['fallback'] === false) {
-                throw new BroadcastingException(
-                    sprintf(
-                        'Failed to create broadcaster for connection "%s" with error: %s.',
-                        $name,
-                        $throwable->getMessage(),
-                    ),
-                    0,
-                    $throwable,
-                );
-            }
-
-            if ($config['fallback'] === $name) {
-                throw new InvalidBroadcasterException(sprintf(
-                    '`%s` broadcasting configuration cannot fallback to itself.',
-                    $name,
-                ), 0, $throwable);
-            }
-
-            $fallbackBroadcaster = clone static::get($config['fallback']);
-            $registry->set($name, $fallbackBroadcaster);
+            static::handleBroadcasterBuildFailure($name, $config, $registry, $throwable);
         }
+    }
+
+    /**
+     * Apply fallback / null-broadcaster handling when driver creation fails.
+     *
+     * @param string $name Connection name
+     * @param array<string, mixed> $config Connection config
+     * @param \Crustum\Broadcasting\Registry\BroadcasterRegistry $registry Registry
+     * @param \Throwable $throwable Creation failure
+     * @return void
+     * @throws \Crustum\Broadcasting\Exception\BroadcastingException
+     * @throws \Crustum\Broadcasting\Exception\InvalidBroadcasterException
+     */
+    protected static function handleBroadcasterBuildFailure(
+        string $name,
+        array $config,
+        BroadcasterRegistry $registry,
+        Throwable $throwable,
+    ): void {
+        if (!array_key_exists('fallback', $config)) {
+            $registry->set($name, new NullBroadcaster());
+            trigger_error($throwable->getMessage(), E_USER_WARNING);
+
+            return;
+        }
+
+        if ($config['fallback'] === false) {
+            throw new BroadcastingException(
+                sprintf(
+                    'Failed to create broadcaster for connection "%s" with error: %s.',
+                    $name,
+                    $throwable->getMessage(),
+                ),
+                0,
+                $throwable,
+            );
+        }
+
+        if ($config['fallback'] === $name) {
+            throw new InvalidBroadcasterException(sprintf(
+                '`%s` broadcasting configuration cannot fallback to itself.',
+                $name,
+            ), 0, $throwable);
+        }
+
+        $fallbackBroadcaster = clone static::get($config['fallback']);
+        $registry->set($name, $fallbackBroadcaster);
     }
 
     /**
@@ -264,6 +291,11 @@ class Broadcasting
                     ? $event->broadcastUniqueKey()
                     : null;
                 $pending->unique(true, is_string($uniqueKey) ? $uniqueKey : null);
+
+                $uniqueFor = UniqueBroadcastJob::resolveUniqueFor($event);
+                if ($uniqueFor !== null) {
+                    $pending->uniqueFor($uniqueFor);
+                }
             }
 
             $queueName = static::resolveBroadcastQueue($event);
@@ -283,10 +315,82 @@ class Broadcasting
                 $pending->priority($priority);
             }
 
-            $pending->queue($queueName);
+            if (static::broadcastsToSynchronousMercureConnections($event)) {
+                $pending->send();
+            } else {
+                $pending->queue($queueName);
+            }
         }
 
         return $pending;
+    }
+
+    /**
+     * Determine if the given event only targets synchronous Mercure connections.
+     *
+     * Events may declare their connections via `broadcastConnections()`; a
+     * single non-Mercure or asynchronous Mercure connection keeps the event
+     * queued. Connection routing itself still uses `PendingBroadcast`
+     * (`connection()`), this check only decides sync-vs-queue dispatch.
+     *
+     * @param \Crustum\Broadcasting\Event\BroadcastableInterface $event Event object
+     * @return bool
+     */
+    protected static function broadcastsToSynchronousMercureConnections(BroadcastableInterface $event): bool
+    {
+        $connections = method_exists($event, 'broadcastConnections')
+            ? (array)$event->broadcastConnections()
+            : [null];
+
+        if ($connections === []) {
+            return false;
+        }
+
+        foreach ($connections as $connection) {
+            $name = $connection instanceof BackedEnum
+                ? (string)$connection->value
+                : (string)($connection ?? 'default');
+
+            if (!static::isSynchronousMercureConnection($name)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether a connection is a non-`async` Mercure connection.
+     *
+     * Inspects configuration only, so merely dispatching an event never
+     * builds a broadcaster as a side effect.
+     *
+     * @param string $name Connection name
+     * @return bool
+     */
+    protected static function isSynchronousMercureConnection(string $name): bool
+    {
+        $config = static::getConfig($name);
+        if (!is_array($config)) {
+            return false;
+        }
+
+        $className = $config['className'] ?? null;
+        if ($className instanceof MercureBroadcaster) {
+            return !$className->isAsync();
+        }
+
+        if (is_string($className)) {
+            $resolved = class_exists($className)
+                ? $className
+                : App::className($className, 'Broadcaster', 'Broadcaster');
+
+            if (is_string($resolved) && is_a($resolved, MercureBroadcaster::class, true)) {
+                return empty($config['async']);
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -328,9 +432,9 @@ class Broadcasting
             static::_buildBroadcaster($connection);
         } catch (InvalidBroadcasterException $invalidBroadcasterException) {
             if ($connection === 'default') {
-                $connection = Configure::read('Broadcasting.default');
+                $connection = Configure::read('Broadcasting.default') ?? 'null';
 
-                return static::get($connection);
+                return static::get((string)$connection);
             }
 
             throw $invalidBroadcasterException;
@@ -428,6 +532,89 @@ class Broadcasting
     }
 
     /**
+     * Broadcast multiple personalized messages.
+     *
+     * Accepts broadcastable event objects and/or flat specs
+     * `{channel, event, data, socket?}`.
+     *
+     * @param array<mixed> $broadcasts Event objects or flat specs
+     * `{channel, event, data, socket?}`.
+     * @param string $connection Connection name
+     * @param int $chunkSize Max items per driver batch request (default 100;
+     *  drivers may apply a lower configured ceiling, e.g. Pusher's
+     *  `bulk.max_batch_size`)
+     * @return void
+     */
+    public static function bulk(array $broadcasts, string $connection = 'default', int $chunkSize = 100): void
+    {
+        if ($broadcasts === []) {
+            return;
+        }
+
+        static::get($connection)->bulkBroadcast($broadcasts, $chunkSize);
+    }
+
+    /**
+     * Queue personalized broadcasts as chunked `BulkBroadcastJob`s.
+     *
+     * Event objects are normalized to flat arrays before enqueue so workers
+     * do not need to unserialize application event classes.
+     *
+     * @param array<mixed> $broadcasts Event objects or flat specs
+     * `{channel, event, data, socket?}`.
+     * @param string $connection Connection name
+     * @param array<string, mixed> $options Queue options; `chunkSize` controls job size
+     * @return void
+     */
+    public static function queueBulk(array $broadcasts, string $connection = 'default', array $options = []): void
+    {
+        if ($broadcasts === []) {
+            return;
+        }
+
+        $chunkSize = (int)($options['chunkSize'] ?? 100);
+        unset($options['chunkSize']);
+
+        if ($chunkSize < 1) {
+            $chunkSize = 100;
+        }
+
+        $broadcaster = static::get($connection);
+        $normalized = $broadcaster instanceof BaseBroadcaster
+            ? $broadcaster->normalizeBulkBroadcasts($broadcasts)
+            : [];
+
+        if ($normalized === []) {
+            return;
+        }
+
+        foreach (array_chunk($normalized, $chunkSize) as $chunk) {
+            $jobData = [
+                'broadcasts' => $chunk,
+                'connection' => $connection,
+                'chunkSize' => $chunkSize,
+            ];
+
+            try {
+                static::getQueueAdapter()->push(BulkBroadcastJob::class, $jobData, $options);
+
+                Log::info(__(
+                    'Bulk broadcast queued successfully ({0} items) with config {1}',
+                    count($chunk),
+                    $connection,
+                ));
+            } catch (Exception $exception) {
+                Log::error(__(
+                    'Failed to queue bulk broadcast ({0} items) with config {1}: {2}',
+                    count($chunk),
+                    $connection,
+                    $exception->getMessage(),
+                ));
+            }
+        }
+    }
+
+    /**
      * Internal method to queue a broadcast event.
      *
      * @param array<string>|string $channels Channel names to broadcast to
@@ -444,7 +631,8 @@ class Broadcasting
 
         $unique = !empty($options['unique']);
         $uniqueKey = $options['uniqueKey'] ?? null;
-        unset($options['unique'], $options['uniqueKey']);
+        $uniqueFor = $options['uniqueFor'] ?? null;
+        unset($options['unique'], $options['uniqueKey'], $options['uniqueFor']);
 
         $jobData = [
             'eventName' => $event,
@@ -457,7 +645,23 @@ class Broadcasting
             $jobData['uniqueKey'] = $uniqueKey;
         }
 
+        if ($unique && $uniqueFor !== null) {
+            $jobData['uniqueFor'] = (int)$uniqueFor;
+        }
+
         $jobClass = $unique ? UniqueBroadcastJob::class : BroadcastJob::class;
+
+        if ($unique && static::getQueueAdapter()->isDuplicate($jobClass, $jobData, $options)) {
+            EventManager::instance()->dispatch(new Event(BroadcastingPlugin::EVENT_UNIQUE_SKIPPED, null, [
+                'jobClass' => $jobClass,
+                'eventName' => $event,
+                'channels' => $channelArray,
+                'payload' => $payload,
+                'connection' => $config,
+            ]));
+
+            return;
+        }
 
         try {
             static::getQueueAdapter()->push($jobClass, $jobData, $options);
@@ -583,9 +787,7 @@ class Broadcasting
     public static function initFromConfigure(array $connections): void
     {
         foreach ($connections as $name => $config) {
-            if (!isset(static::$_config[$name])) {
-                static::$_config[$name] = $config;
-            }
+            static::$_config[$name] ??= $config;
         }
     }
 }

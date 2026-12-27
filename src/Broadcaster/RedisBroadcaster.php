@@ -52,7 +52,15 @@ class RedisBroadcaster extends BaseBroadcaster
     /**
      * Authenticate a request for a channel.
      *
+     * Guarded (`private-`/`presence-`) channels require an authenticated
+     * user and a registered channel callback approving the access, like
+     * the other drivers: authentication alone never grants a guarded
+     * channel. Presence callbacks may return the member payload, which
+     * becomes `user_info`; otherwise it is formatted from the user.
+     *
      * @param \Psr\Http\Message\ServerRequestInterface $request HTTP request
+     * @throws \Crustum\Broadcasting\Exception\BroadcastingException When guarded channel has no authenticated user
+     * @throws \Crustum\Broadcasting\Exception\InvalidChannelException When no callback matches or the callback denies access
      * @return mixed Authentication result
      */
     public function auth(ServerRequestInterface $request): mixed
@@ -63,18 +71,25 @@ class RedisBroadcaster extends BaseBroadcaster
             throw new BroadcastingException('Missing channel name', 400);
         }
 
-        $user = $this->resolveAuthenticatedUser($request);
+        if (!$this->isGuardedChannel($channelName)) {
+            return ['auth' => true];
+        }
 
-        if ($this->isGuardedChannel($channelName)) {
-            $normalizedChannel = $this->normalizeChannelName($channelName);
+        $presence = str_starts_with($channelName, 'presence-');
+        $user = $this->retrieveUserFromRequest($request, $channelName);
+        if ($user === null) {
+            throw new BroadcastingException(
+                $presence
+                    ? 'User not authenticated for presence channel'
+                    : 'User not authenticated for private channel',
+                401,
+            );
+        }
 
-            if (str_starts_with($channelName, 'private-')) {
-                return $this->authenticatePrivateChannel($normalizedChannel, $user);
-            }
+        $result = $this->verifyUserCanAccessChannel($request, $channelName);
 
-            if (str_starts_with($channelName, 'presence-')) {
-                return $this->authenticatePresenceChannel($normalizedChannel, $user);
-            }
+        if ($presence) {
+            return $this->authenticatePresenceChannel($channelName, $user, $result);
         }
 
         return ['auth' => true];
@@ -135,6 +150,101 @@ class RedisBroadcaster extends BaseBroadcaster
 
             throw new BroadcastingException('Redis broadcast failed: ' . $exception->getMessage(), 500, $exception);
         }
+    }
+
+    /**
+     * Broadcast multiple personalized messages via a single Lua eval.
+     *
+     * @param array<mixed> $broadcasts Event objects or flat broadcast specs
+     * @param int $chunkSize Max channel/message pairs per eval
+     * @return void
+     */
+    public function bulkBroadcast(array $broadcasts, int $chunkSize = 100): void
+    {
+        $normalized = $this->normalizeBulkBroadcasts($broadcasts);
+        if ($normalized === []) {
+            return;
+        }
+
+        $maxBatchSize = (int)($this->config['bulk']['max_batch_size'] ?? 100);
+        if ($maxBatchSize < 1) {
+            $maxBatchSize = 100;
+        }
+
+        $chunkSize = max(1, min($chunkSize, $maxBatchSize));
+
+        foreach (array_chunk($normalized, $chunkSize) as $chunk) {
+            $this->sendBulkToRedis($chunk);
+        }
+    }
+
+    /**
+     * Publish personalized bulk items with one Lua script call.
+     *
+     * ARGV layout: channel1, message1, channel2, message2, ...
+     *
+     * @param list<array{channel: string, event: string, data: array<string, mixed>, socket: string|null}> $batch Normalized items
+     * @return void
+     */
+    protected function sendBulkToRedis(array $batch): void
+    {
+        $args = [];
+
+        foreach ($batch as $item) {
+            $channels = $this->formatChannels([$item['channel']]);
+            $channelName = $channels[0] ?? $item['channel'];
+            $payload = $item['data'];
+            $socket = $item['socket'];
+
+            $this->logBroadcast(
+                [$channelName],
+                $item['event'],
+                $socket !== null ? $payload + ['socket' => $socket] : $payload,
+            );
+
+            $message = json_encode([
+                'event' => $item['event'],
+                'data' => $this->formatPayload($payload),
+                'socket' => $socket,
+            ]);
+
+            if ($message === false) {
+                throw new BroadcastingException('Failed to encode bulk message to JSON', 500);
+            }
+
+            $args[] = $channelName;
+            $args[] = $message;
+        }
+
+        try {
+            $this->getRedisConnection()->eval(
+                $this->getBulkBroadcastScript(),
+                $args,
+                0,
+            );
+        } catch (Exception $exception) {
+            throw new BroadcastingException(
+                'Redis bulk broadcast failed: ' . $exception->getMessage(),
+                500,
+                $exception,
+            );
+        }
+    }
+
+    /**
+     * Lua script for personalized bulk publish.
+     *
+     * ARGV odd indices = channels, even indices = messages.
+     *
+     * @return string
+     */
+    protected function getBulkBroadcastScript(): string
+    {
+        return <<<'LUA'
+for i = 1, #ARGV, 2 do
+    redis.call('publish', ARGV[i], ARGV[i + 1])
+end
+LUA;
     }
 
     /**
@@ -232,29 +342,19 @@ LUA;
     }
 
     /**
-     * Authenticate private channel.
-     *
-     * @param string $channel Channel name
-     * @param mixed $user User data
-     * @return array{auth: bool} Authentication result
-     */
-    protected function authenticatePrivateChannel(string $channel, mixed $user): array
-    {
-        if (!$user) {
-            throw new BroadcastingException('User not authenticated for private channel', 401);
-        }
-
-        return ['auth' => true];
-    }
-
-    /**
      * Authenticate presence channel.
      *
+     * A non-empty array callback result becomes the member payload,
+     * matching the other drivers; boolean approval formats the member
+     * payload from the authenticated user instead.
+     *
      * @param string $channel Channel name
-     * @param mixed $user User data
-     * @return array{auth: bool, channel_data: array{id: int|string, user_info: array{id: int|string, name: string}}|array{}} Authentication result
+     * @param mixed $user Normalized user payload
+     * @param mixed $result Channel callback result
+     * @throws \Crustum\Broadcasting\Exception\BroadcastingException When the user is not authenticated
+     * @return array{auth: bool, channel_data: array{id: int|string, user_info: array<string, mixed>}} Authentication result
      */
-    protected function authenticatePresenceChannel(string $channel, mixed $user): array
+    protected function authenticatePresenceChannel(string $channel, mixed $user, mixed $result = null): array
     {
         if (!$user) {
             throw new BroadcastingException('User not authenticated for presence channel', 401);
@@ -264,7 +364,10 @@ LUA;
 
         return [
             'auth' => true,
-            'channel_data' => $userData,
+            'channel_data' => [
+                'id' => $userData['id'],
+                'user_info' => is_array($result) && $result !== [] ? $result : $userData['user_info'],
+            ],
         ];
     }
 

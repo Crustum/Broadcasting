@@ -105,6 +105,22 @@ return [
                     'host' => env('PUSHER_HOST'),
                     'port' => env('PUSHER_PORT', 443),
                     'scheme' => env('PUSHER_SCHEME', 'https'),
+                    /**
+                     * Master key for end-to-end encrypted private channels
+                     * (`private-encrypted-`). Base64-encoded 32 bytes; see
+                     * docs/index.md#encrypted-private-channels.
+                     */
+                    'encryption_master_key_base64' => env('PUSHER_ENCRYPTION_MASTER_KEY'),
+                ],
+                /**
+                 * Personalized bulk (`triggerBatch`) max events per HTTP request.
+                 * Default 100 is this plugin's default for self-hosted servers.
+                 * Hosted Pusher `batch_events` accepts at most 10 events per
+                 * request — set `max_batch_size=10` when targeting hosted Pusher
+                 * (see docs/index.md#bulk-broadcasting).
+                 */
+                'bulk' => [
+                    'max_batch_size' => (int)env('PUSHER_BULK_MAX_BATCH_SIZE', 100),
                 ],
             ],
 
@@ -117,6 +133,32 @@ return [
             'redis' => [
                 'className' => 'Crustum/Broadcasting.Redis',
                 'connection' => env('BROADCASTING_REDIS_CONNECTION', 'default'),
+            ],
+
+            /**
+             * Mercure driver for Server-Sent Events broadcasting.
+             *
+             * Requires `symfony/mercure`; encrypted channels additionally
+             * require `web-token/jwt-library`. See
+             * `Crustum\Broadcasting\Mercure\MercureHubFactory` for options.
+             */
+            'mercure' => [
+                'className' => 'Crustum/Broadcasting.Mercure',
+                'url' => env('MERCURE_URL'),
+                'public_url' => env('MERCURE_PUBLIC_URL'),
+                'secret' => env('MERCURE_JWT_SECRET'),
+                'encryption_key' => env('MERCURE_ENCRYPTION_KEY'),
+                'claims' => [
+                    'iss' => env('MERCURE_JWT_ISSUER'),
+                ],
+                'subscribe_expiration' => (int)env('MERCURE_SUBSCRIBE_EXPIRATION', 5),
+                /**
+                 * Broadcast Mercure events synchronously instead of queueing them.
+                 * Publishing an update is fast, since the hub dispatches it to
+                 * subscribers asynchronously. Queue workers publish over HTTP and
+                 * therefore require a `url`.
+                 */
+                'async' => (bool)env('MERCURE_ASYNC', false),
             ],
         ],
 
