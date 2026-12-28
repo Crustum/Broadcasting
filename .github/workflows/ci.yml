@@ -19,7 +19,7 @@ jobs:
     with:
       php-versions: '["8.2", "8.3", "8.4", "8.5", "8.6"]'
       db-types: '["mysql", "pgsql"]'
-      db-name: 'rhythm_test'
+      db-name: 'broadcasting_test'
       with-redis: true
       test-cmd: 'vendor/bin/phpunit --configuration=phpunit.xml --display-deprecations --display-incomplete --display-skipped'
       coverage-php: '8.2'
