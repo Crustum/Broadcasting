@@ -114,7 +114,10 @@ return [
                 ],
                 /**
                  * Personalized bulk (`triggerBatch`) max events per HTTP request.
-                 * Pusher multi-tenant cloud limit is 100; self-hosted servers may allow more.
+                 * Default 100 is this plugin's default for self-hosted servers.
+                 * Hosted Pusher `batch_events` accepts at most 10 events per
+                 * request — set `max_batch_size=10` when targeting hosted Pusher
+                 * (see docs/index.md#bulk-broadcasting).
                  */
                 'bulk' => [
                     'max_batch_size' => (int)env('PUSHER_BULK_MAX_BATCH_SIZE', 100),

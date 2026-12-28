@@ -143,8 +143,8 @@ class MercureHubFactory
     public static function assertCookiePath(HubInterface $hub): void
     {
         if (
-            str_starts_with($hub->getCookieName(), '__') &&
-            parse_url($hub->getPublicUrl(), PHP_URL_SCHEME) === 'http'
+            str_starts_with($hub->getCookieName(), '__')
+            && parse_url($hub->getPublicUrl(), PHP_URL_SCHEME) === 'http'
         ) {
             throw new InvalidArgumentException(
                 sprintf(

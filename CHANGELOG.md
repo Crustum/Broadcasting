@@ -5,6 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0]
+
+### Fixed
+
+- Mercure bulk broadcast keeps socket exclusion per item, chunk envelopes list only their own chunk's channels, and guarded (private/presence) channels are published individually. A private update no longer discloses neighbouring channel names in its topics or envelope
+- Mercure authorization hardening: empty or unusable resolver users are denied instead of receiving grants, and presence grants carry `user_id`/`user_info` derived from the broadcast identifier
+- Pusher presence data, user resolvers, authentication and socket handling in bulk broadcasts; the Pusher bulk batch contract honours chunk size and `bulk.max_batch_size`, with the default of 100 restored coherently across the facade, driver, interface, bulk job and config (hosted Pusher still requires `max_batch_size=10`, see docs)
+- User resolver handling harmonized in `BaseBroadcaster` for all drivers: entity, `ArrayAccess`, array and identity resolvers normalize identically for channel authorization, presence and user authentication
+- `BaseBroadcaster::resolveAuthenticatedUser()` normalizes entity resolvers into the array user-auth payload (broadcast identifier preferred) instead of raising a `TypeError`, falls back to the request identity, and returns null for unusable users
+- Presence `user_info.id` now matches `user_id` (the broadcast identifier) instead of the raw `id` field when they differ
+- Redis broadcaster now runs registered channel callbacks for private/presence authorization (previously any authenticated user was granted any guarded channel); a presence callback array becomes `user_info`, and guarded channels without a matching callback are denied like on the other drivers
+- Channel-class callbacks registered on patterns without a model parameter throw a `BroadcastingException` (400) instead of a generic `Exception`
+
+### Changed
+
+- Bump `symfony/mercure` dev constraint to `^0.10.0` and widen runtime Symfony ranges (`routing`, `http-foundation`, `config`) to `^8.0`
+- Raise `web-token/jwt-library` minimum to `^4.3` (suggest and dev) for end-to-end encrypted Mercure channels; deprecated `JWEBuilder::create()` and `JWEDecrypter::decryptUsingKey*()` usages removed
+- Raise `pusher/pusher-php-server` minimum to `^7.2.1`
+- Composer analysis scripts (`stan`, `stan-tests`, `stan-baseline`) now call `vendor/bin/phpstan` instead of `tools/phpstan`
+- CI moved to the shared reusable test and cs-stan workflows
+
+## [1.5.0]
+
+### Added
+
+- `Broadcasting.uniqueSkipped` event dispatched when a unique broadcast is skipped as a duplicate (`BroadcastingPlugin::EVENT_UNIQUE_SKIPPED`, with job class, event name, channels, payload, and connection in the event data)
+- `QueueAdapterInterface::isDuplicate()` probe so queue backends can report a pending duplicate without enqueueing
+
+### Fixed
+
+- Pusher `broadcast()` triggers each `private-encrypted-` channel with its own `trigger()` call while plain channels keep the 100-channel batching
+- Pusher `auth()` rejects a non-string `channel_name` with a 403 (`InvalidChannelException::unauthorized`) instead of fataling
+
+### Changed
+
+- Test suite moved from PHPUnit mocks to `jasonmccreary/double` (`^1.1`)
+
 ## [1.4.2]
 
 ### Added

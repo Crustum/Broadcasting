@@ -3,16 +3,19 @@ declare(strict_types=1);
 
 namespace Crustum\Broadcasting\Broadcaster;
 
+use ArrayAccess;
 use Cake\Datasource\EntityInterface;
 use Cake\Http\Cookie\Cookie;
 use Cake\Http\Response;
 use Crustum\Broadcasting\Channel\Channel;
+use Crustum\Broadcasting\Channel\ChannelInterface;
 use Crustum\Broadcasting\Exception\BroadcastingException;
 use Crustum\Broadcasting\Exception\InvalidChannelException;
 use Crustum\Broadcasting\Mercure\ChannelEncrypter;
 use Crustum\Broadcasting\Mercure\MercureHubFactory;
 use Crustum\Broadcasting\Trait\PusherChannelConventionsTrait;
 use DateTimeImmutable;
+use Exception;
 use JsonException;
 use Psr\Http\Message\ServerRequestInterface;
 use Symfony\Component\HttpFoundation\Cookie as SymfonyCookie;
@@ -152,9 +155,10 @@ class MercureBroadcaster extends BaseBroadcaster
         $data = $request->getParsedBody();
         $raw = is_array($data) ? ($data['channel_names'] ?? []) : [];
         if (
-            !is_array($raw) || $raw === [] ||
-            count($raw) > 100 ||
-            $raw !== array_filter($raw, is_string(...))
+            !is_array($raw)
+            || $raw === []
+            || count($raw) > 100
+            || $raw !== array_filter($raw, is_string(...))
         ) {
             throw new InvalidChannelException('Access denied.', 403);
         }
@@ -182,7 +186,7 @@ class MercureBroadcaster extends BaseBroadcaster
     /**
      * Broadcast a message to channels as Mercure updates.
      *
-     * @param array<string> $channels Channel names
+     * @param array<string|\Crustum\Broadcasting\Channel\Channel> $channels Channel names or channel objects
      * @param string $event Event name
      * @param array<string, mixed> $payload Message payload
      * @return void
@@ -286,15 +290,19 @@ class MercureBroadcaster extends BaseBroadcaster
     }
 
     /**
-     * Broadcast multiple personalized messages, grouping items that share
-     * the same payload into a single Mercure publish with multiple topics.
+     * Broadcast multiple personalized messages, grouping public items that
+     * share the same payload into a single Mercure publish with multiple
+     * topics.
      *
-     * The Mercure spec allows multiple `topic` parameters per POST, so items
-     * with identical event + data + privacy are merged into one Update.
-     * Encrypted channels are published individually (each needs its own JWE).
+     * The Mercure spec allows multiple `topic` parameters per POST, so
+     * public items with identical event + data are merged into one Update.
+     * Guarded (private/presence) and encrypted channels are published
+     * individually through `broadcast()`: a private update must never list
+     * neighbouring channel names in its topics or envelope, and each
+     * encrypted channel needs its own JWE.
      *
      * @param array<mixed> $broadcasts Event objects or flat broadcast specs
-     * @param int $chunkSize Max topics per publish request (default 100)
+     * @param int $chunkSize Max topics per public publish request (default 100)
      * @return void
      */
     public function bulkBroadcast(array $broadcasts, int $chunkSize = 100): void
@@ -309,50 +317,57 @@ class MercureBroadcaster extends BaseBroadcaster
         $chunkSize = max(1, $chunkSize);
 
         $publicGroups = [];
-        $privateGroups = [];
-        $encryptedItems = [];
+        $individualItems = [];
 
-        foreach ($normalized as $item) {
-            $channel = $item['channel'];
-            $payload = $item['data'];
+        try {
+            foreach ($normalized as $item) {
+                $channel = $item['channel'];
+                $payload = $item['data'];
 
-            if ($this->isEncryptedChannel($channel)) {
-                $encryptedItems[] = $item;
-                continue;
-            }
+                if ($this->isEncryptedChannel($channel) || $this->isGuardedChannel($channel)) {
+                    $individualItems[] = $item;
+                    continue;
+                }
 
-            $groupKey = $item['event'] . "\0" . json_encode($payload, JSON_THROW_ON_ERROR);
-            if ($this->isGuardedChannel($channel)) {
-                $privateGroups[$groupKey][] = $channel;
-            } else {
+                $groupKey = $item['event'] . "\0" . json_encode($payload, JSON_THROW_ON_ERROR)
+                    . "\0" . ($item['socket'] ?? '');
                 $publicGroups[$groupKey][] = $channel;
             }
-        }
 
-        foreach ($publicGroups as $groupKey => $channels) {
-            $envelope = $this->buildBulkEnvelope($groupKey, $channels);
-            foreach (array_chunk($channels, $chunkSize) as $chunk) {
-                $this->hub->publish(new Update(
-                    array_map($this->topic(...), $chunk),
-                    $envelope,
-                    false,
-                ));
+            foreach ($publicGroups as $groupKey => $channels) {
+                foreach (array_chunk($channels, $chunkSize) as $chunk) {
+                    $this->hub->publish(new Update(
+                        array_map($this->topic(...), $chunk),
+                        $this->buildBulkEnvelope($groupKey, $chunk),
+                        false,
+                    ));
+                }
             }
-        }
 
-        foreach ($privateGroups as $groupKey => $channels) {
-            $envelope = $this->buildBulkEnvelope($groupKey, $channels);
-            foreach (array_chunk($channels, $chunkSize) as $chunk) {
-                $this->hub->publish(new Update(
-                    array_map($this->topic(...), $chunk),
-                    $envelope,
-                    true,
-                ));
+            foreach ($individualItems as $item) {
+                $payload = $item['data'];
+                if ($item['socket'] !== null) {
+                    $payload['socket'] = $item['socket'];
+                }
+                $this->broadcast([$item['channel']], $item['event'], $payload);
             }
-        }
-
-        foreach ($encryptedItems as $item) {
-            $this->broadcast([$item['channel']], $item['event'], $item['data']);
+        } catch (BroadcastingException $exception) {
+            throw $exception;
+        } catch (JsonException $exception) {
+            throw new BroadcastingException(
+                sprintf('Mercure error: %s.', $exception->getMessage()),
+                500,
+                $exception,
+            );
+        } catch (Throwable $throwable) {
+            throw new BroadcastingException(
+                sprintf(
+                    'Mercure error: %s.',
+                    $throwable->getPrevious()?->getMessage() ?? $throwable->getMessage(),
+                ),
+                500,
+                $throwable,
+            );
         }
     }
 
@@ -365,12 +380,10 @@ class MercureBroadcaster extends BaseBroadcaster
      */
     private function buildBulkEnvelope(string $groupKey, array $channels): string
     {
-        $nullPos = strpos($groupKey, "\0");
-        assert($nullPos !== false);
-        $event = substr($groupKey, 0, $nullPos);
-        $payload = json_decode(substr($groupKey, $nullPos + 1), true, 512, JSON_THROW_ON_ERROR);
+        [$event, $payloadJson, $socket] = array_pad(explode("\0", $groupKey), 3, '');
+        $payload = json_decode($payloadJson, true, 512, JSON_THROW_ON_ERROR);
 
-        return $this->updateData($channels, $event, $payload, null);
+        return $this->updateData($channels, $event, $payload, $socket !== '' ? $socket : null);
     }
 
     /**
@@ -508,7 +521,7 @@ class MercureBroadcaster extends BaseBroadcaster
             $channelUser = $this->retrieveUserFromRequest($request, $normalized);
             $result = $channelUser === null ? false : $this->channelAuthResult($request, $channelName);
 
-            if ($result === false || $result === null) {
+            if (empty($result)) {
                 $entry['denied'] = true;
                 $entries[] = $entry;
 
@@ -539,7 +552,9 @@ class MercureBroadcaster extends BaseBroadcaster
                     ],
                     [
                         'user_id' => $this->userIdentifier($channelUser),
-                        'user_info' => $result,
+                        'user_info' => is_array($result)
+                            ? $result
+                            : $this->formatUserData($channelUser)['user_info'],
                     ],
                 );
             } else {
@@ -589,8 +604,9 @@ class MercureBroadcaster extends BaseBroadcaster
         mixed $user = null,
     ): SymfonyCookie {
         $claims = [];
-        if ($user !== null) {
-            $claims['sub'] = $this->userIdentifier($user);
+        $normalizedUser = $this->normalizeChannelUser($user);
+        if ($normalizedUser !== null) {
+            $claims['sub'] = $this->userIdentifier($normalizedUser);
         }
 
         $hubRequest = SfRequest::create((string)$request->getUri(), 'POST');
@@ -665,7 +681,7 @@ class MercureBroadcaster extends BaseBroadcaster
     {
         $result = $this->channelAuthResult($request, $channel);
 
-        return $result !== false && $result !== null;
+        return !empty($result);
     }
 
     /**
@@ -685,6 +701,16 @@ class MercureBroadcaster extends BaseBroadcaster
             }
 
             $user = $this->retrieveUserFromRequest($request, $channel);
+
+            if (is_string($callback) && class_exists($callback)) {
+                $channelHandler = new $callback();
+                if (!$channelHandler instanceof ChannelInterface) {
+                    throw new Exception("Channel class {$callback} must implement ChannelInterface");
+                }
+
+                return $channelHandler->join($user, $this->resolveModelFromChannel($pattern, $channel));
+            }
+
             $keys = $this->extractChannelKeys($pattern, $channel);
             $params = [];
             foreach ($keys as $key => $value) {
@@ -726,22 +752,20 @@ class MercureBroadcaster extends BaseBroadcaster
      * Same pattern as notification routing (`routeNotificationFor...`):
      * a specific method on the entity wins, otherwise the default `id`
      * applies. Plain payloads carry the identifier under the `id` key
-     * (see `PusherBroadcaster` presence auth and `BaseBroadcaster::formatUserData()`).
+     * (see `PusherBroadcaster` presence auth and `BaseBroadcaster::formatUserData()`,
+     * which derives the id through the same candidate extraction, so
+     * presence `user_id` and `user_info.id` always agree).
+     * Payloads without a usable `id` yield an empty string instead of
+     * warning; normalized channel users always carry a usable id.
      *
-     * @param \Cake\Datasource\EntityInterface|array<string, mixed> $user Authenticated user payload
+     * @param \Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed> $user Authenticated user payload
      * @return string Broadcasting identifier
      */
-    protected function userIdentifier(EntityInterface|array $user): string
+    protected function userIdentifier(EntityInterface|ArrayAccess|array $user): string
     {
-        if (is_array($user)) {
-            return (string)$user['id'];
-        }
+        $id = $this->extractUserIdCandidate($user);
 
-        if (method_exists($user, 'getBroadcastIdentifier')) {
-            return (string)$user->getBroadcastIdentifier();
-        }
-
-        return (string)$user->get('id');
+        return $this->isUsableUserId($id) ? (string)$id : '';
     }
 
     /**

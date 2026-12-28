@@ -10,6 +10,7 @@ use Cake\Core\Configure;
 use Cake\Routing\Router;
 use Cake\TestSuite\TestCase;
 use Crustum\Broadcasting\Command\ChannelCommand;
+use JMac\Testing\Integrations\PHPUnit\VerifiesDoubles;
 use ReflectionClass;
 use TestApp\Application;
 use TestApp\Model\Entity\User;
@@ -22,6 +23,7 @@ use TestApp\Model\Entity\User;
 class ChannelCommandTest extends TestCase
 {
     use ConsoleIntegrationTestTrait;
+    use VerifiesDoubles;
 
     /**
      * setUp method

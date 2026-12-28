@@ -7,6 +7,8 @@ use BackedEnum;
 use Cake\Core\App;
 use Cake\Core\Configure;
 use Cake\Core\StaticConfigTrait;
+use Cake\Event\Event;
+use Cake\Event\EventManager;
 use Cake\Log\Log;
 use Crustum\Broadcasting\Broadcaster\BaseBroadcaster;
 use Crustum\Broadcasting\Broadcaster\BroadcasterInterface;
@@ -538,7 +540,9 @@ class Broadcasting
      * @param array<mixed> $broadcasts Event objects or flat specs
      * `{channel, event, data, socket?}`.
      * @param string $connection Connection name
-     * @param int $chunkSize Max items per driver batch request
+     * @param int $chunkSize Max items per driver batch request (default 100;
+     *  drivers may apply a lower configured ceiling, e.g. Pusher's
+     *  `bulk.max_batch_size`)
      * @return void
      */
     public static function bulk(array $broadcasts, string $connection = 'default', int $chunkSize = 100): void
@@ -646,6 +650,18 @@ class Broadcasting
         }
 
         $jobClass = $unique ? UniqueBroadcastJob::class : BroadcastJob::class;
+
+        if ($unique && static::getQueueAdapter()->isDuplicate($jobClass, $jobData, $options)) {
+            EventManager::instance()->dispatch(new Event(BroadcastingPlugin::EVENT_UNIQUE_SKIPPED, null, [
+                'jobClass' => $jobClass,
+                'eventName' => $event,
+                'channels' => $channelArray,
+                'payload' => $payload,
+                'connection' => $config,
+            ]));
+
+            return;
+        }
 
         try {
             static::getQueueAdapter()->push($jobClass, $jobData, $options);

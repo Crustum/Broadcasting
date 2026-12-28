@@ -71,7 +71,7 @@ class UniqueBroadcastJob extends BroadcastJob
             $class = $class->getParentClass();
         }
 
-        if ($attribute instanceof UniqueFor && $attributeDeclaringClass instanceof ReflectionClass) {
+        if ($attribute instanceof UniqueFor) {
             if (static::childPropertyOverridesAttribute($event, $reflection, $attributeDeclaringClass)) {
                 $property = $reflection->getProperty('uniqueFor');
 

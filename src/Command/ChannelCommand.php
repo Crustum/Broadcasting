@@ -42,7 +42,7 @@ class ChannelCommand extends BakeCommand
     {
         $name = $this->args->getArgumentAt(0);
         if (empty($name)) {
-            $this->io->err('<error>You must provide a channel name.</error>');
+            $this->io->error('<error>You must provide a channel name.</error>');
             $this->io->out('Example: bin/cake bake channel Order');
 
             return static::CODE_ERROR;
@@ -56,7 +56,7 @@ class ChannelCommand extends BakeCommand
 
         $content = $this->getContent($name);
         if (empty($content)) {
-            $this->io->err("<warning>No generated content for '{$name}', not generating template.</warning>");
+            $this->io->error("<warning>No generated content for '{$name}', not generating template.</warning>");
 
             return static::CODE_ERROR;
         }

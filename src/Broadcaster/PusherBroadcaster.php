@@ -8,9 +8,9 @@ use Authentication\IdentityInterface;
 use Cake\Collection\Collection;
 use Cake\Datasource\EntityInterface;
 use Cake\Http\Response;
-use Cake\Http\ServerRequest;
-use Closure;
+use Crustum\Broadcasting\Channel\Channel;
 use Crustum\Broadcasting\Exception\BroadcastingException;
+use Crustum\Broadcasting\Exception\InvalidChannelException;
 use Crustum\Broadcasting\Trait\PusherChannelConventionsTrait;
 use Exception;
 use Psr\Http\Message\ServerRequestInterface;
@@ -103,6 +103,11 @@ class PusherBroadcaster extends BaseBroadcaster
      */
     public function auth(ServerRequestInterface $request): array|Response
     {
+        $rawChannelName = $this->getRawChannelNameFromRequest($request);
+        if ($rawChannelName !== null && !is_string($rawChannelName)) {
+            throw InvalidChannelException::unauthorized('invalid-channel-name');
+        }
+
         $channelName = $this->getChannelNameFromRequest($request);
         $socketId = $this->getSocketIdFromRequest($request);
 
@@ -167,15 +172,45 @@ class PusherBroadcaster extends BaseBroadcaster
     }
 
     /**
+     * Format channels array into strings.
+     *
+     * @param array<int, string|\Crustum\Broadcasting\Channel\Channel> $channels Channel names or channel objects
+     * @return array<int, string> String channel names
+     */
+    protected function formatChannels(array $channels): array
+    {
+        return array_map(
+            fn($channel): string => $channel instanceof Channel ? $channel->getName() : (string)$channel,
+            $channels,
+        );
+    }
+
+    /**
      * Broadcast a message to channels.
      *
-     * @param array<string> $channels Channel names
+     * @param array<string|\Crustum\Broadcasting\Channel\Channel> $channels Channel names or channel objects
      * @param string $event Event name
      * @param array<string, mixed> $payload Message payload
      * @return void
+     * @throws \Crustum\Broadcasting\Exception\BroadcastingException
      */
     public function broadcast(array $channels, string $event, array $payload = []): void
     {
+        $socket = null;
+        if (array_key_exists('socket', $payload)) {
+            $socketCandidate = $payload['socket'];
+            unset($payload['socket']);
+            if ($socketCandidate !== null && $socketCandidate !== '') {
+                if (!is_string($socketCandidate)) {
+                    throw new BroadcastingException(
+                        'Broadcast socket must be a non-empty string or null.',
+                        400,
+                    );
+                }
+                $socket = $socketCandidate;
+            }
+        }
+
         $channels = $this->formatChannels($channels);
 
         if ($channels === []) {
@@ -184,18 +219,18 @@ class PusherBroadcaster extends BaseBroadcaster
 
         $this->logBroadcast($channels, $event, $payload);
 
-        $socket = null;
-        if (isset($payload['socket'])) {
-            $socket = $payload['socket'];
-            unset($payload['socket']);
-        }
-
         $parameters = $socket !== null ? ['socket_id' => $socket] : [];
 
-        $channelsCollection = new Collection($channels);
-        $channelsCollection->chunk(100)->each(function ($channelChunk) use ($event, $payload, $parameters): void {
+        $channelCollection = new Collection($channels);
+        $isEncrypted = fn(string $channel): bool => str_starts_with($channel, 'private-encrypted-');
+
+        $channelCollection->reject($isEncrypted)->chunk(100)->each(function ($channelChunk) use ($event, $payload, $parameters): void {
             $channelArray = is_array($channelChunk) ? $channelChunk : $channelChunk->toArray();
-            $this->pusherClient->trigger($channelArray, $event, $payload, $parameters);
+            $this->pusherClient->trigger(array_values($channelArray), $event, $payload, $parameters);
+        });
+
+        $channelCollection->filter($isEncrypted)->each(function (string $channel) use ($event, $payload, $parameters): void {
+            $this->pusherClient->trigger([$channel], $event, $payload, $parameters);
         });
     }
 
@@ -203,7 +238,8 @@ class PusherBroadcaster extends BaseBroadcaster
      * Broadcast multiple personalized messages via Pusher batch API.
      *
      * @param array<mixed> $broadcasts Event objects or flat broadcast specs
-     * @param int $chunkSize Max events per triggerBatch call
+     * @param int $chunkSize Max events per triggerBatch call; capped by the
+     *  `bulk.max_batch_size` config ceiling (default 100)
      * @return void
      */
     public function bulkBroadcast(array $broadcasts, int $chunkSize = 100): void
@@ -228,7 +264,7 @@ class PusherBroadcaster extends BaseBroadcaster
                 $channelName = $channels[0] ?? $item['channel'];
                 $payload = $item['data'];
 
-                $this->logBroadcast([$channelName], $item['event'], $item['socket'] !== null
+                $this->logBroadcast([$channelName], $item['event'], $item['socket'] !== null && $item['socket'] !== ''
                     ? $payload + ['socket' => $item['socket']]
                     : $payload);
 
@@ -238,7 +274,7 @@ class PusherBroadcaster extends BaseBroadcaster
                     'data' => $payload,
                 ];
 
-                if ($item['socket'] !== null) {
+                if ($item['socket'] !== null && $item['socket'] !== '') {
                     $entry['socket_id'] = $item['socket'];
                 }
 
@@ -281,7 +317,7 @@ class PusherBroadcaster extends BaseBroadcaster
     /**
      * Get user data for user authentication.
      *
-     * @param \Authentication\IdentityInterface|\Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array{id: string|int, username?: string, full_name?: string} $user User identity
+     * @param \Authentication\IdentityInterface|\Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed> $user User identity
      * @return array<string, mixed>
      */
     protected function getUserData(IdentityInterface|EntityInterface|ArrayAccess|array $user): array
@@ -313,14 +349,22 @@ class PusherBroadcaster extends BaseBroadcaster
                 throw new BroadcastingException('User not authenticated for presence channel.', 403);
             }
 
-            $userData = $this->getUserData($user);
+            $resolvedId = $this->extractUserIdCandidate($user);
+            $userId = $this->isUsableUserId($resolvedId) ? (string)$resolvedId : null;
 
-            $userId = $user instanceof EntityInterface ? $user->get('id') : $user['id'];
+            if ($userId === null || $userId === '') {
+                throw new BroadcastingException('User not authenticated for presence channel.', 403);
+            }
+
+            $userInfo = is_array($result) && $result !== []
+                ? $result
+                : $this->getUserData($user)['user_info'];
+
             $authString = $this->pusherClient->authorizePresenceChannel(
                 $channelName,
                 $socketId,
-                (string)$userId,
-                $userData['user_info'],
+                $userId,
+                $userInfo,
             );
 
             return $this->decodePusherResponse($request, $authString);
@@ -389,22 +433,19 @@ class PusherBroadcaster extends BaseBroadcaster
     /**
      * Resolve the authenticated user from the request.
      *
+     * Delegates to the shared `retrieveUserFromRequest()` logic: the
+     * registered user resolver wins, the request identity is the
+     * fallback, and the result is normalized to a usable user or null.
+     * Presence and user authentication therefore see the same user the
+     * channel callbacks saw.
+     *
      * @param \Psr\Http\Message\ServerRequestInterface $request HTTP request
-     * @return \Authentication\IdentityInterface|\Cake\Datasource\EntityInterface|null User identity or null
+     * @return \Authentication\IdentityInterface|\Cake\Datasource\EntityInterface|\ArrayAccess<string, mixed>|array<string, mixed>|null User identity or null
      */
-    protected function resolveUserFromRequest(ServerRequestInterface $request): IdentityInterface|EntityInterface|null
-    {
-        if ($this->authenticatedUserCallback instanceof Closure) {
-            $result = ($this->authenticatedUserCallback)($request);
-
-            return $result instanceof IdentityInterface ? $result : null;
-        }
-
-        if ($request instanceof ServerRequest) {
-            return $this->retrieveUserFromCakeRequest($request);
-        }
-
-        return null;
+    protected function resolveUserFromRequest(
+        ServerRequestInterface $request,
+    ): IdentityInterface|EntityInterface|ArrayAccess|array|null {
+        return $this->normalizeChannelUser($this->retrieveUserFromRequest($request, ''));
     }
 
     /**
@@ -421,7 +462,9 @@ class PusherBroadcaster extends BaseBroadcaster
             return null;
         }
 
-        return $body['socket_id'] ?? null;
+        $socketId = $body['socket_id'] ?? null;
+
+        return is_string($socketId) ? $socketId : null;
     }
 
     /**

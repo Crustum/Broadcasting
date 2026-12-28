@@ -23,13 +23,6 @@ use SensitiveParameter;
 class ChannelEncrypter
 {
     /**
-     * Lazily built JWE builder, reused across updates.
-     *
-     * @var \Jose\Component\Encryption\JWEBuilder|null
-     */
-    protected ?JWEBuilder $jweBuilder = null;
-
-    /**
      * Lazily built compact JWE serializer.
      *
      * @var \Jose\Component\Encryption\Serializer\CompactSerializer|null
@@ -74,10 +67,12 @@ class ChannelEncrypter
      */
     public function encrypt(string $plaintext, string $channel): string
     {
-        $this->jweBuilder ??= new JWEBuilder(new AlgorithmManager([new Dir(), new A256GCM()]));
         $this->serializer ??= new CompactSerializer();
 
-        $jwe = $this->jweBuilder->create()
+        // A fresh builder per update: JWEBuilder::create() was deprecated in
+        // web-token/jwt-library 4.3.0 (the builder is immutable there), and a
+        // reused builder would accumulate state on mutable (< 4.3.0) builders.
+        $jwe = (new JWEBuilder(new AlgorithmManager([new Dir(), new A256GCM()])))
             ->withPayload($plaintext)
             ->withSharedProtectedHeader(['alg' => 'dir', 'enc' => 'A256GCM'])
             ->addRecipient(new JWK([

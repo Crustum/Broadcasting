@@ -148,8 +148,8 @@ class BroadcastingAuthControllerTest extends TestCase
         $this->assertStringStartsWith('test-key:', $response['auth']);
 
         $channelData = json_decode($response['channel_data'], true);
-        $this->assertEquals($user->get('id'), $channelData['user_id']);
-        $this->assertEquals($user->get('full_name'), $channelData['user_info']['name']);
+        $this->assertEquals((string)$user->get('id'), $channelData['user_id']);
+        $this->assertEquals($user->get('username'), $channelData['user_info']['name']);
     }
 
     /**

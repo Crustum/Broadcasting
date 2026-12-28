@@ -732,14 +732,21 @@ To create a custom queue adapter, implement `QueueAdapterInterface`:
 ```php
 class CustomQueueAdapter implements QueueAdapterInterface
 {
-    public function push(string $jobClass, array $data = [], array $options = []): bool
+    public function push(string $jobClass, array $data = [], array $options = []): void
     {
-        return true;
+        // Enqueue $jobClass with $data ...
     }
 
     public function getUniqueId(string $eventName, string $type, array $data = []): string
     {
         return uniqid($eventName . '_' . $type);
+    }
+
+    public function isDuplicate(string $jobClass, array $data = [], array $options = []): bool
+    {
+        // Return true when an identical unique job is already queued,
+        // so Broadcasting can dispatch the `Broadcasting.uniqueSkipped` event.
+        return false;
     }
 }
 ```
@@ -1197,7 +1204,7 @@ Broadcasting::queueBulk($events, 'default', [
 
 #### Driver details
 
-**Pusher** batches items into `triggerBatch` calls. Each chunk is sent as a single HTTP request to the Pusher API. The maximum batch size is capped by the `bulk.max_batch_size` connection config value:
+**Pusher** batches items into `triggerBatch` calls. Each chunk is sent as a single HTTP request to the Pusher API. Batch size has two ceilings, both defaulting to 100: the `bulk.max_batch_size` connection config is the hard ceiling per `batch_events` call, and the `chunkSize` argument of `Broadcasting::bulk()` / `bulkBroadcast()` (default 100) is a caller ceiling at or below it. The effective batch size is the smaller of the two, so an explicit chunk size above the config ceiling is capped. Warning: hosted Pusher `batch_events` accepts at most 10 events per request — when targeting hosted Pusher, set `max_batch_size=10` (and the bulk chunk size accordingly). Self-hosted setups that accept larger batches must raise both:
 
 ```php
 'pusher' => [
@@ -1207,6 +1214,10 @@ Broadcasting::queueBulk($events, 'default', [
         'max_batch_size' => 200,
     ],
 ],
+```
+
+```php
+Broadcasting::bulk($events, 'pusher', 200);
 ```
 
 **Redis** publishes all channel/message pairs in a single Lua `eval` call per chunk, minimizing round-trips. The Lua script iterates ARGV in pairs (channel, message) and calls `redis.call('publish', ...)` for each.

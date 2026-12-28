@@ -8,6 +8,7 @@ use Cake\TestSuite\TestCase;
 use Crustum\Broadcasting\Job\BroadcastJob;
 use Crustum\Broadcasting\Queue\CakeQueueAdapter;
 use Crustum\Broadcasting\Queue\QueueAdapterInterface;
+use Enqueue\Client\MessagePriority;
 use ReflectionClass;
 
 /**
@@ -93,7 +94,7 @@ class CakeQueueAdapterTest extends TestCase
             'channels' => ['private-user.123'],
             'payload' => ['user' => ['id' => 123, 'name' => 'Test']],
         ];
-        $options = ['delay' => 60, 'priority' => 10];
+        $options = ['delay' => 60, 'priority' => MessagePriority::HIGH];
 
         $adapter->push($jobClass, $data, $options);
 
