@@ -731,7 +731,7 @@ class PusherBroadcasterTest extends TestCase
     public function testAuthWithInvalidChannelClassThrowsException(): void
     {
         $this->expectException(Exception::class);
-        $this->expectExceptionMessage('Channel class TestApp\Broadcasting\InvalidChannel must implement ChannelInterface');
+        $this->expectExceptionMessage('Channel class ' . InvalidChannel::class . ' must implement ChannelInterface');
 
         $config = [
             'app_id' => 'test-app-id',

@@ -29,10 +29,10 @@ Broadcasting::channel('presence-test-{suffix}', function ($user, $suffix): false
 
 Broadcasting::channel('private-restricted-{suffix}', fn($user, $suffix): false => false);
 
-Broadcasting::channel('private-error-channel', function ($user): void {
+Broadcasting::channel('private-error-channel', function ($user): never {
     throw new Exception('Channel authorization error');
 });
 
-Broadcasting::channel('private-error-{suffix}', function ($user, $suffix): void {
+Broadcasting::channel('private-error-{suffix}', function ($user, $suffix): never {
     throw new Exception('Channel authorization error');
 });
